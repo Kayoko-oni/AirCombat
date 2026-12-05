@@ -735,7 +735,7 @@ def _build_cma_enhanced_utility(
         )
         urgency = float(task_urgencies[attacker_idx])
 
-        base_row = -cfg.distance_weight * distance_row
+        base_row = -cfg.distance_weight * (distance_row / max(1e-9, cfg.max_operational_distance))
         base_row = base_row + cfg.relative_speed_weight * relative_row
         utility[:, attacker_idx] = base_row + load_term + cfg.urgency_weight * urgency
 

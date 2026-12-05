@@ -1,8 +1,11 @@
 from typing import List
+import logging
 import numpy as np
 
 import yaml
 import os
+import subprocess
+from pathlib import Path
 from utils.obj_voxelizer import voxelize_obj
 from utils.map_grid import MapGrid
 
@@ -18,8 +21,22 @@ from Visual.render_utils import (
 )
 
 
+LOGGER = logging.getLogger(__name__)
+
+
+def _load_visual_config() -> dict:
+    """读取 config.yaml 的 visual 段（S1：D1/D2 参数不走 main.py 传参）。"""
+    try:
+        import yaml
+        cfg_path = Path(__file__).resolve().parents[1] / "config.yaml"
+        return (yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}).get("visual", {}) or {}
+    except Exception:
+        return {}
+
+
 class Open3DDisplay:
-    def __init__(self, map_size=(1000, 1000), obj_model_path=None, enable_trails=True, enable_dashed_lines=True):
+    def __init__(self, map_size=(1000, 1000), obj_model_path=None, enable_trails=True,
+                 enable_dashed_lines=True, geometry_update_every=None, minimal_mode=None):
         try:
             import open3d as o3d
             from open3d.visualization import gui, rendering
@@ -30,17 +47,41 @@ class Open3DDisplay:
 
         self.enable_trails = enable_trails          # 是否生成轨迹线
         self.enable_dashed_lines = enable_dashed_lines  # 是否生成虚线连线
+        _vis = _load_visual_config()
+        self.geometry_update_every = max(1, int(
+            geometry_update_every if geometry_update_every is not None
+            else _vis.get("geometry_update_every", 4)))     # D1：每 N 帧重建轨迹/虚线
+        self.minimal_mode = bool(
+            minimal_mode if minimal_mode is not None else _vis.get("minimal_mode", False))  # D2
+        self._frame_counter = 0
 
         self.o3d = o3d
         self.gui = gui
         self.rendering = rendering
+        try:   # S7f：HUD 绝对定位导致顶层子控件多，这条 WARNING 无害，静音到 Error 级
+            self.o3d.utility.set_verbosity_level(self.o3d.utility.VerbosityLevel.Error)
+        except Exception:
+            pass
         self.map_size = map_size
         self.app = self.gui.Application.instance
         self.app.initialize()
         self.window = self.app.create_window("AirCombat", 1024, 768)
         self.scene_widget = self.gui.SceneWidget()
         self.scene_widget.scene = self.rendering.Open3DScene(self.window.renderer)
+        self.scene = self.scene_widget.scene   # S8a：别名，光照/阴影/天空从这里设置
         self.window.add_child(self.scene_widget)
+        try:   # S8a：柔和阴影 + 暖色太阳 + 天空底色（不改几何）
+            sun_dir = np.array([-0.35, -0.5, -0.8], dtype=np.float32)
+            sun_color = np.array([1.0, 0.96, 0.90], dtype=np.float32)
+            bg_color = np.array([0.62, 0.72, 0.86, 1.0], dtype=np.float32)
+            self.scene.set_lighting(self.scene.SOFT_SHADOWS, sun_dir)
+            self.scene.scene.enable_sun_light(True)
+            # 注意：本机 Open3D 的签名是 (direction, color, intensity)
+            self.scene.scene.set_sun_light(sun_dir, sun_color, 60000.0)
+            self.scene.set_background(bg_color)
+            self.scene.show_skybox(False)
+        except Exception as exc:
+            LOGGER.warning("[Visual] lighting setup failed: %s", exc)
 
         self.drone_geoms = {}          # 存活无人机几何体名称 -> True
         self.active_effects = {}       # 特效信息: key -> dict
@@ -60,7 +101,7 @@ class Open3DDisplay:
         self._hud_darkred = self.gui.Color(0.90, 0.10, 0.25, 1.0)  # ARD
         self._hud_emerald = self.gui.Color(0.15, 0.80, 0.20, 1.0)  # Scout
         self._hud_cyan    = self.gui.Color(0.15, 0.80, 0.95, 1.0)  # Interceptor
-        self._hud_brown   = self.gui.Color(1.00, 0.40, 0.10, 1.0)  # AntiEW
+        self._hud_brown   = self.gui.Color(1.00, 0.40, 0.10, 1.0)
 
         # HUD 布局常量
         self._hud_x = 16
@@ -76,6 +117,7 @@ class Open3DDisplay:
             "offense":  2,
             "defense":  3,
             "status":   5,
+            "radar":    6,
             "hp":       7,
             "legend_off": 9,
             "legend_def": 10,
@@ -86,6 +128,53 @@ class Open3DDisplay:
             lbl.background_color = self._hud_bg
             self.window.add_child(lbl)
             self._hud_labels[key] = lbl
+
+        # S7b-E：路径开关按钮（终端抢焦点时仍可用）
+        self._paths_button = None
+        try:
+            self._paths_button = self.gui.Button("Paths (T)")
+            self._paths_button.set_on_clicked(self._toggle_paths)
+            self.window.add_child(self._paths_button)
+        except Exception as exc:
+            print(f"[HUD] paths button unavailable: {exc}")
+            self._paths_button = None
+
+        # S7c：底部命令栏（TextEdit + Run + 反馈行）
+        self._cmd_queue = []
+        self._cmd_buffer = ""
+        self._cmd_edit = None
+        self._cmd_run = None
+        self._cmd_paste = None
+        self._cmd_feedback = None
+        self._cmd_buttons = []
+        self._last_drones = []
+        try:
+            self._cmd_edit = self.gui.TextEdit()
+            self._cmd_edit.placeholder_text = "cmd: help"
+            self._cmd_edit.set_on_value_changed(self._on_cmd_value_changed)
+            self.window.add_child(self._cmd_edit)
+
+            self._cmd_run = self.gui.Button("Run")
+            self._cmd_run.set_on_clicked(self._submit_cmd)
+            self.window.add_child(self._cmd_run)
+
+            self._cmd_paste = self.gui.Button("Paste")
+            self._cmd_paste.set_on_clicked(self._paste_into_edit)
+            self.window.add_child(self._cmd_paste)
+
+            self._cmd_feedback = self.gui.Label("cmd: help")
+            self.window.add_child(self._cmd_feedback)
+
+            # S7d：快捷按钮行（点击即入队，走同一套 _execute_cmd）
+            for _label, _cmd in (("Paths", "paths"), ("Trails", "trails"),
+                                 ("Pause", "pause"), ("Resume", "resume"),
+                                 ("Stats", "stats"), ("Quit", "quit")):
+                _btn = self.gui.Button(_label)
+                _btn.set_on_clicked(lambda c=_cmd: self._cmd_queue.append(c))
+                self.window.add_child(_btn)
+                self._cmd_buttons.append(_btn)
+        except Exception as exc:
+            print(f"[Cmd] command bar unavailable: {exc}")
 
         # FPS 追踪
         self._fps_frame_count = 0
@@ -107,28 +196,28 @@ class Open3DDisplay:
         self.obj_model_path = obj_model_path
         self.city_mesh = None
 
+        self._config = None                # S8b-4d：合并后的配置（由 main 注入）
+        self.background = None             # S8-0：load_background 的结果
+        self._pending_radars = []          # 雷达对象（HUD 计数与渲染共用）
+        self._radar_render_enabled = True  # render=false 时只显示 HUD 不建几何体
         self.map_data_initialized = False   # 地图数据是否已生成
         self.buildings = None               # 建筑列表
         self.map_grid = None                # 障碍物网格对象
 
-        self.offensive_types = {"AttackDrone", "TankDrone", "AntiRadiationDrone", "EWDrone"}
+        self.offensive_types = {"AttackDrone", "TankDrone", "AntiRadiationDrone"}
         self.drone_color_map = {
             "AttackDrone": (0.65, 0.2, 0.85),
             "TankDrone": (1.0, 0.85, 0.1),
             "AntiRadiationDrone": (0.9, 0.15, 0.3),
-            "EWDrone": (0.1, 0.6, 1.0),
             "ScoutDrone": (0.2, 0.8, 0.2),
             "InterceptorDrone": (0.2, 0.8, 0.95),
-            "AntiEWDrone": (1.0, 0.4, 0.1),
         }
         self.drone_color_names = {
             "AttackDrone": "purple",
             "TankDrone": "yellow",
             "AntiRadiationDrone": "deep-red",
-            "EWDrone": "blue",
             "ScoutDrone": "green",
             "InterceptorDrone": "cyan",
-            "AntiEWDrone": "orange",
         }
 
         # Set up camera
@@ -141,6 +230,11 @@ class Open3DDisplay:
         self.scene_widget.set_view_controls(self.gui.SceneWidget.Controls.ROTATE_CAMERA)
 
     def _mouse_callback(self, event):
+        if event.type == self.gui.MouseEvent.Type.BUTTON_DOWN:
+            try:
+                self.window.set_focus_widget(self.scene_widget)   # S7b-E：按键优先进窗口
+            except Exception:
+                pass
         if event.type == self.gui.MouseEvent.Type.BUTTON_DOWN and event.is_button_down(self.gui.MouseButton.RIGHT):
             bounds = self.o3d.geometry.AxisAlignedBoundingBox(
                 np.array([-1000, -1000, -100], dtype=np.float64),
@@ -154,7 +248,15 @@ class Open3DDisplay:
     def _key_callback(self, event):
         """键盘快捷键：R=重置视角 P=暂停 T=切换路径显示"""
         if event.type == self.gui.KeyEvent.Type.DOWN:
+            if getattr(event, "is_repeat", False):   # 按住不放时不重复切换（S7b-E）
+                return self.gui.SceneWidget.EventCallbackResult.CONSUMED
             key = event.key
+            if key == 256:   # Esc：把焦点还给 3D 场景
+                try:
+                    self.window.set_focus_widget(self.scene_widget)
+                except Exception:
+                    pass
+                return self.gui.SceneWidget.EventCallbackResult.CONSUMED
             if key == ord('R') or key == ord('r'):
                 bounds = self.o3d.geometry.AxisAlignedBoundingBox(
                     np.array([-1000, -1000, -100], dtype=np.float64),
@@ -168,28 +270,136 @@ class Open3DDisplay:
                 print(f"[HUD] Paused: {self.paused}")
                 return self.gui.SceneWidget.EventCallbackResult.CONSUMED
             elif key == ord('T') or key == ord('t'):
-                self.show_paths = not self.show_paths
-                print(f"[HUD] Show paths: {self.show_paths}")
+                self._toggle_paths()
                 return self.gui.SceneWidget.EventCallbackResult.CONSUMED
         return self.gui.SceneWidget.EventCallbackResult.IGNORED
 
+    def _paste_into_edit(self) -> None:
+        """按钮粘贴：读剪贴板 → 清洗 → 写入输入框 → 立即提交执行（S7f）。"""
+        text = (self._read_clipboard() or "").replace("\n", " ").replace("\r", " ").strip()
+        if not text:
+            if self._cmd_feedback is not None:
+                self._cmd_feedback.text = "clipboard unavailable"
+            return
+        if self._cmd_edit is not None:
+            self._cmd_edit.text_value = text
+        self._submit_cmd()          # 粘贴即执行，不用再按回车
+        if self._cmd_feedback is not None:
+            self._cmd_feedback.text = f"> {text[:80]}"
+
+    def _read_clipboard(self) -> str:
+        """跨平台读剪贴板；全部失败返回 ""（每命令 2s 超时，异常吞掉）。"""
+        for cmd in (["wl-paste", "-n"],
+                    ["xclip", "-o", "-selection", "clipboard"],
+                    ["xsel", "-ob"],
+                    ["pbpaste"]):
+            try:
+                out = subprocess.run(cmd, capture_output=True, text=True, timeout=2)
+                if out.returncode == 0 and out.stdout.strip():
+                    return out.stdout
+            except Exception:
+                continue
+        try:   # tkinter 兜底
+            import tkinter
+            root = tkinter.Tk()
+            root.withdraw()
+            text = root.clipboard_get()
+            root.destroy()
+            return text or ""
+        except Exception:
+            return ""
+
+    def _on_window_key(self, event) -> bool:
+        """窗口级键盘：Enter 提交、Ctrl+V 粘贴；其余不拦截。"""
+        try:
+            if event.type != self.gui.KeyEvent.Type.DOWN:
+                return False
+            key = getattr(event, "key", 0)
+            ctrl = False
+            try:
+                ctrl = bool(self.window.get_key_modifiers() & self.gui.KeyModifier.CTRL)
+            except Exception:
+                ctrl = False
+            if key in (13, 10):                       # Enter
+                if (self._cmd_buffer or "").strip():
+                    self._submit_cmd()
+                return True
+            if ctrl and key in (ord('V'), ord('v')):
+                text = self._read_clipboard()
+                if not text:
+                    if self._cmd_feedback is not None:
+                        self._cmd_feedback.text = "clipboard unavailable"
+                    return True
+                text = text.replace("\n", " ").replace("\r", " ").strip()
+                if self._cmd_edit is not None:
+                    self._cmd_edit.text_value = text
+                if self._cmd_feedback is not None:
+                    self._cmd_feedback.text = f"pasted: {text[:60]}"
+                return True
+        except Exception as exc:
+            if self._cmd_feedback is not None:
+                self._cmd_feedback.text = f"key error: {exc}"
+        return False
+
     def open_window(self):
+        try:   # S8b-4j：只环绕、不滚转（保持上方向）
+            self.scene_widget.set_view_controls(
+                self.gui.SceneWidget.Controls.ROTATE_CAMERA_SPHERE)
+        except Exception as exc:
+            print(f"[Visual] camera controls not applied: {exc}")
         self.scene_widget.set_on_mouse(self._mouse_callback)
         self.scene_widget.set_on_key(self._key_callback)
+        self.window.set_on_key(self._on_window_key)
         self.window.set_on_layout(self._on_layout)
         self.window.show(True)
 
     def _add_ground_plane(self):
+        # S8b-4k：模型自带地面时可跳过灰板
+        mode = "plane"
+        try:
+            mode = str(((self._config or {}).get("visual") or {}).get("ground_mode", "plane") or "plane").lower()
+        except Exception:
+            mode = "plane"
+        _bg = getattr(self, "background", None)
+        _has_ground = bool(getattr(_bg, "has_ground", False)) if _bg is not None else False
+        if mode == "none":
+            LOGGER.warning("[Ground] ground_mode=none, skip plane")
+            return
+        if mode == "model" or (mode == "auto" and _has_ground):
+            LOGGER.warning("[Ground] skip plane: model has ground")
+            return
+        # S8b-4i：地面 = 背景 mesh 的 XY bbox + 30 m/边，居中于 bbox，且不超过地图尺寸
+        if self.city_mesh is not None:
+            bb = self.city_mesh.get_axis_aligned_bounding_box()
+            size_x = float(bb.max_bound[0] - bb.min_bound[0]) + 60.0
+            size_y = float(bb.max_bound[1] - bb.min_bound[1]) + 60.0
+            cx = float(bb.min_bound[0] + bb.max_bound[0]) / 2.0
+            cy = float(bb.min_bound[1] + bb.max_bound[1]) / 2.0
+        else:
+            size_x = float(self.map_size[0])
+            size_y = float(self.map_size[1])
+            cx, cy = 0.0, 0.0
+        size_x = min(float(self.map_size[0]), size_x)
+        size_y = min(float(self.map_size[1]), size_y)
         ground = self.o3d.geometry.TriangleMesh.create_box(
-            width=self.map_size[0],
-            height=self.map_size[1],
+            width=size_x,
+            height=size_y,
             depth=0.1,
         )
-        ground.translate([-self.map_size[0] / 2, -self.map_size[1] / 2, -0.1])
+        try:
+            _vis = (self._config or {}).get("visual") or {}
+            if str(_vis.get("ground_mode", "plane") or "plane").lower() != "plane":
+                _bgz = getattr(self.background, "ground_z", None)
+                ground_z = float(_bgz) if _bgz is not None else float(_vis.get("ground_z") or 0.0)
+            else:
+                ground_z = float(_vis.get("ground_z") or 0.0)
+        except Exception:
+            ground_z = 0.0
+        ground.translate([cx - size_x / 2, cy - size_y / 2, ground_z - 0.1])
         ground.compute_vertex_normals()
-        ground.paint_uniform_color((0.92, 0.92, 0.92))
+        ground.paint_uniform_color((0.78, 0.78, 0.78))
         material = self.rendering.MaterialRecord()
-        material.base_color = (0.92, 0.92, 0.92, 0.95)
+        material.base_color = (0.78, 0.78, 0.78, 0.95)
         self.scene_widget.scene.add_geometry("ground_plane", ground, material)
 
     def _add_static_objects(self, base_position):  #只在首次更新时添加静态物体（坐标轴、地面、基地模型、建筑）
@@ -199,10 +409,16 @@ class Open3DDisplay:
         self.scene_widget.scene.add_geometry("coord_frame", coord_frame, self.rendering.MaterialRecord())
         # 地面
         self._add_ground_plane()
+        # 水面（S8b-5，与地面同批）
+        self._add_water_plane()
         # 基地模型
         self._add_base_model(base_position)
         #添加建筑物
         self._add_buildings()
+        # 地形封底（S8b-6b，纯渲染）
+        self._add_terrain_skirt()
+        # 地面雷达（首帧一次性创建；render=false 时内部直接返回）
+        self._add_radars()
 
         self.static_objects_added = True
 
@@ -217,13 +433,162 @@ class Open3DDisplay:
         self.scene_widget.scene.add_geometry("base_model", base_mesh, material)
         
 
+    def set_radars(self, radars, render=True):
+        """登记雷达；render=False 时只更新 HUD 计数，不建几何体。"""
+        self._pending_radars = list(radars or [])
+        self._radar_render_enabled = bool(render)
+
+    # 兼容旧调用名
+    def add_radars(self, radars):
+        self.set_radars(radars)
+
+    def _make_radar_mesh(self, size=8.0, height=24.0):
+        """手写四棱锥（底边半径 size、高 height）；不用 create_cone(resolution=4)。"""
+        o3d = self.o3d
+        s_, h_ = float(size), float(height)
+        verts = [
+            [-s_, -s_, 0.0], [s_, -s_, 0.0], [s_, s_, 0.0], [-s_, s_, 0.0],
+            [0.0, 0.0, h_],
+        ]
+        faces = [[0, 1, 2], [0, 2, 3], [0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]]
+        mesh = o3d.geometry.TriangleMesh()
+        mesh.vertices = o3d.utility.Vector3dVector(verts)
+        mesh.triangles = o3d.utility.Vector3iVector(faces)
+        mesh.remove_duplicated_vertices()
+        mesh.remove_degenerate_triangles()
+        mesh.compute_vertex_normals()
+        mesh.paint_uniform_color((0.95, 0.10, 0.10))
+        return mesh
+
+    def _add_radars(self):
+        """首帧把已登记的雷达逐座加入场景（S9b-3：便于被摧毁时单独移除）。"""
+        radars = getattr(self, "_pending_radars", None)
+        if not radars or not getattr(self, "_radar_render_enabled", True):
+            return
+        try:
+            self._radar_by_name = {str(r.name): r for r in radars}
+            self._radar_cone_names = {}
+            for radar in radars:
+                cone = self._make_radar_mesh(size=float(getattr(radar, "size", 8.0)), height=24.0)
+                cone.translate([float(radar.position[0]), float(radar.position[1]),
+                                float(radar.position[2]) if len(radar.position) > 2 else 0.0])
+                cone.compute_vertex_normals()
+                material = self.rendering.MaterialRecord()
+                material.shader = "defaultLit"
+                material.base_color = (0.95, 0.10, 0.10, 1.0)
+                gname = f"radar_cone_{radar.name}"
+                self.scene_widget.scene.add_geometry(gname, cone, material)
+                self._radar_cone_names[str(radar.name)] = gname
+            print(f"[Radar] 显示 {len(radars)} 座地面雷达（红色四棱锥）")
+        except Exception as exc:
+            print(f"[Radar] 雷达渲染失败（不影响仿真）: {exc}")
+
+    def _sync_radar_geoms(self):
+        """S9b-3：雷达被摧毁后移除对应锥体（HUD 计数不动）。"""
+        names = getattr(self, "_radar_cone_names", None)
+        if not names:
+            return
+        for rname, gname in list(names.items()):
+            radar = getattr(self, "_radar_by_name", {}).get(rname)
+            if radar is None or not radar.is_alive():
+                try:
+                    self.scene_widget.scene.remove_geometry(gname)
+                except Exception:
+                    pass
+                names.pop(rname, None)
+
+    def _add_water_plane(self):
+        """S8b-5：visual.water 为 true 时加水面（默认 extent*1.5，z=water_level）。"""
+        vis = (self._config or {}).get("visual") or {}
+        if not vis.get("water"):
+            return
+        try:
+            size = float(vis.get("water_extent") or (float(vis.get("background_extent", 1000.0)) * 1.5))
+            level = float(vis.get("water_level", 0.0) or 0.0)
+        except Exception:
+            return
+        water = self.o3d.geometry.TriangleMesh.create_box(width=size, height=size, depth=0.1)
+        water.translate([-size / 2, -size / 2, level - 0.1])
+        water.compute_vertex_normals()
+        material = self.rendering.MaterialRecord()
+        material.shader = "defaultLit"
+        material.base_color = (0.10, 0.35, 0.55, 0.85)
+        self.scene_widget.scene.add_geometry("water_plane", water, material)
+        LOGGER.warning("[Water] plane %.0fx%.0f at z=%.2f", size, size, level)
+
+    def _add_terrain_skirt(self):
+        """S8b-6b：给开放地形壳加边界侧壁（纯渲染，不进 MapGrid/仿真）。"""
+        vis = (self._config or {}).get("visual") or {}
+        if not vis.get("terrain_skirt"):
+            return
+        mesh = self.city_mesh
+        if mesh is None:
+            return
+        try:
+            # 先焊接重复顶点，否则未焊接的 glb 会把几乎所有边都当成边界
+            welded = self.o3d.geometry.TriangleMesh(mesh)
+            welded.remove_duplicated_vertices()
+            welded.remove_duplicated_triangles()
+            verts = np.asarray(welded.vertices)
+            tris = np.asarray(welded.triangles)
+            if len(tris) == 0:
+                return
+            edges = np.vstack([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
+            edges = np.sort(edges, axis=1)
+            uniq, counts = np.unique(edges, axis=0, return_counts=True)
+            boundary = uniq[counts == 1]
+            water = float(vis.get("water_level", 0.0) or 0.0)
+            bottom = water - 2.0
+            vmap, new_verts, faces = {}, [], []
+
+            def _vid(x, y, z):
+                key = (round(float(x), 3), round(float(y), 3), round(float(z), 3))
+                idx = vmap.get(key)
+                if idx is None:
+                    idx = len(new_verts)
+                    vmap[key] = idx
+                    new_verts.append([float(x), float(y), float(z)])
+                return idx
+
+            for a, b in boundary:
+                pa, pb = verts[a], verts[b]
+                if float(pa[2]) <= water and float(pb[2]) <= water:
+                    continue
+                i0 = _vid(pa[0], pa[1], pa[2])
+                i1 = _vid(pb[0], pb[1], pb[2])
+                i2 = _vid(pb[0], pb[1], bottom)
+                i3 = _vid(pa[0], pa[1], bottom)
+                faces.append([i0, i1, i2])
+                faces.append([i0, i2, i3])
+            if not faces:
+                return
+            skirt = self.o3d.geometry.TriangleMesh()
+            skirt.vertices = self.o3d.utility.Vector3dVector(np.asarray(new_verts))
+            skirt.triangles = self.o3d.utility.Vector3iVector(np.asarray(faces))
+            skirt.compute_vertex_normals()
+            skirt.paint_uniform_color((0.35, 0.33, 0.30))
+            material = self.rendering.MaterialRecord()
+            material.shader = "defaultLit"
+            material.base_color = (0.35, 0.33, 0.30, 1.0)
+            self.scene_widget.scene.add_geometry("terrain_skirt", skirt, material)
+            LOGGER.warning("[Terrain] skirt edges=%d", len(boundary))
+        except Exception as exc:
+            LOGGER.warning("[Terrain] skirt failed: %s", exc)
+
     def _add_buildings(self):
+        bg = getattr(self, "background", None)
+        if bg is not None and getattr(bg, "model", None) is not None:
+            try:   # S8-0：model 后端保留材质
+                self.scene_widget.scene.add_model("city_buildings", bg.model)
+                return
+            except Exception as exc:
+                LOGGER.warning("[Map] add_model failed, fallback to mesh: %s", exc)
         if self.city_mesh is not None:
             material = self.rendering.MaterialRecord()
             material.shader = 'defaultLit'
             material.base_color = (0.7, 0.7, 0.7, 1.0)
             self.scene_widget.scene.add_geometry("city_buildings", self.city_mesh, material)
-            print("[Map] 显示 OBJ 城市模型")
+            LOGGER.warning("[Map] 显示 OBJ 城市模型")
         elif self.buildings is not None:
             combined = self.o3d.geometry.TriangleMesh()
             for center, size in self.buildings:
@@ -238,27 +603,151 @@ class Open3DDisplay:
             material.shader = 'defaultLit'
             material.base_color = (0.8, 0.8, 0.8, 0.92)
             self.scene_widget.scene.add_geometry("city_buildings", combined, material)
-            print(f"[Map] 显示随机建筑: {len(self.buildings)} 个立方体")
+            LOGGER.warning("[Map] 显示随机建筑: %d 个立方体", len(self.buildings))
             
+    def set_config(self, config) -> None:
+        """由 main 注入合并后的配置（含 AIRCOMBAT_SCENE 覆盖），S8b-4d。"""
+        self._config = config
+
     def _init_map_data(self):
         if self.map_data_initialized:
             return
-        if self.obj_model_path and os.path.exists(self.obj_model_path):
-            mesh, obs_grid, obs_height, cell_size, bounds = voxelize_obj(self.obj_model_path)
-            self.city_mesh = mesh
-            self.map_grid = MapGrid.from_arrays(obs_grid, obs_height, cell_size, bounds)
-            print(f"[Map] 使用 OBJ 模型体素化，网格 {obs_grid.shape}")
-        else:
+        _cfg = getattr(self, "_config", None)
+        if _cfg is None:   # 兼容旧调用（未注入配置时读文件）
+            try:
+                _cfg = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yaml")
+                                      .read_text(encoding="utf-8")) or {}
+            except Exception:
+                _cfg = {}
+        try:
+            from utils.background_loader import load_background
+            bg = load_background(_cfg, path=self.obj_model_path)   # S8-0c：None 时读配置
+            min_z = float(bg.mesh.get_min_bound()[2])
+            if abs(min_z) > 0.5:
+                raise RuntimeError(f"地图归一化未对齐：min_z={min_z:.2f}，期望 ±0.5 内")
+            self.background = bg
+            self.city_mesh = bg.mesh
+            self.map_grid = bg.grid
+            _vis = _cfg.get("visual", {}) or {}
+            LOGGER.warning("[Map] backend=%s asset=%s extent=%s grid=%s occupied=%d",
+                           bg.kind, _vis.get("background_asset"), _vis.get("background_extent"),
+                           bg.grid.obstacle_grid.shape, int(bg.grid.obstacle_grid.sum()))
+        except Exception as exc:
+            LOGGER.warning("background load failed: %s; using random 5m buildings", exc)
             from utils.map_loader import generate_buildings
             self.buildings = generate_buildings()
             self.map_grid = MapGrid(self.buildings, cell_size=5.0)
-            print("[Map] 使用随机生成建筑")
         self.map_data_initialized = True
 
     def _on_layout(self, layout_context):
         r = self.window.content_rect
         self.scene_widget.frame = self.gui.Rect(0, 0, r.width, r.height)
+        if getattr(self, "_paths_button", None) is not None:
+            self._paths_button.frame = self.gui.Rect(r.x + 16, r.y + r.height - 44, 120, 28)
+        bar_w = int(r.width * 0.42)
+        if getattr(self, "_cmd_edit", None) is not None:
+            self._cmd_edit.frame = self.gui.Rect(r.x + 16, r.y + r.height - 40, bar_w, 28)
+        if getattr(self, "_cmd_run", None) is not None:
+            self._cmd_run.frame = self.gui.Rect(r.x + 24 + bar_w, r.y + r.height - 40, 64, 28)
+        if getattr(self, "_cmd_paste", None) is not None:
+            self._cmd_paste.frame = self.gui.Rect(r.x + 92 + bar_w, r.y + r.height - 40, 64, 28)
+        if getattr(self, "_cmd_buttons", None):
+            _bx = r.x + 16
+            for _btn in self._cmd_buttons:
+                _btn.frame = self.gui.Rect(_bx, r.y + r.height - 76, 80, 28)
+                _bx += 86
+        if getattr(self, "_cmd_feedback", None) is not None:
+            self._cmd_feedback.frame = self.gui.Rect(r.x + 16, r.y + r.height - 104, r.width - 32, 24)
         return self.gui.Widget.EventCallbackResult.HANDLED
+
+    def process_commands(self) -> None:
+        """消费命令队列（update 帧边界 / pause 分支共用）。"""
+        while self._cmd_queue:
+            self._execute_cmd(self._cmd_queue.pop(0))
+        try:
+            self.window.post_redraw()      # S7d：暂停时也能看到反馈/按钮状态
+        except Exception:
+            pass
+
+    def _on_cmd_value_changed(self, text: str) -> None:
+        """TextEdit 完成编辑（回车）即提交；普通输入不入队。"""
+        self._cmd_buffer = text
+        if text.strip():
+            self._submit_cmd()
+
+    def _submit_cmd(self) -> None:
+        """优先读输入框当前文本；空文本直接返回（幂等，配合 ENTER 不会双提交）。"""
+        raw = ""
+        try:
+            if self._cmd_edit is not None:
+                raw = self._cmd_edit.text_value or ""
+        except Exception:
+            pass
+        cmd = raw.strip() or (self._cmd_buffer or "").strip()
+        self._cmd_buffer = ""
+        try:
+            if self._cmd_edit is not None:
+                self._cmd_edit.text_value = ""
+        except Exception:
+            pass
+        if cmd:
+            self._cmd_queue.append(cmd)
+
+    def _execute_cmd(self, cmd: str) -> None:
+        """在帧边界执行一条命令；未知/异常只回显，不抛。"""
+        parts = cmd.split()
+        head = parts[0].lower()
+        arg = parts[1].lower() if len(parts) > 1 else None
+        try:
+            if head == "help":
+                msg = "cmd: help | paths [on|off] | trails [on|off] | dashed [on|off] | pause | resume | reset | stats | quit"
+            elif head == "paths":
+                self.show_paths = (not self.show_paths) if arg is None else (arg == "on")
+                msg = f"paths {'on' if self.show_paths else 'off'}"
+            elif head == "trails":
+                self.enable_trails = (not self.enable_trails) if arg is None else (arg == "on")
+                msg = f"trails {'on' if self.enable_trails else 'off'}"
+            elif head == "dashed":
+                self.enable_dashed_lines = (not self.enable_dashed_lines) if arg is None else (arg == "on")
+                msg = f"dashed {'on' if self.enable_dashed_lines else 'off'}"
+            elif head == "pause":
+                self.paused = True
+                msg = "paused (time frozen)"
+            elif head == "resume":
+                self.paused = False
+                msg = "running"
+            elif head == "reset":
+                self._reset_camera()
+                msg = "camera reset"
+            elif head == "stats":
+                paths = sum(1 for d in self._last_drones if getattr(d, "_cbs_path", None))
+                msg = (f"FPS={self._fps_current:.1f} frame={self._frame_counter} "
+                       f"drones={len(self._last_drones)} paths={paths} paused={self.paused}")
+                print(f"[Stats] {msg}")
+            elif head == "quit":
+                self.paused = False
+                self.is_open = False
+                self.window.close()
+                return
+            else:
+                msg = f"unknown: {head}"
+        except Exception as exc:      # 任何命令异常都只回显
+            msg = f"error: {exc}"
+        if self._cmd_feedback is not None:
+            self._cmd_feedback.text = msg
+
+    def _reset_camera(self) -> None:
+        bounds = self.o3d.geometry.AxisAlignedBoundingBox(
+            np.array([-1000, -1000, -100], dtype=np.float64),
+            np.array([1000, 1000, 100], dtype=np.float64),
+        )
+        center = np.array([0.0, 0.0, 0.0], dtype=np.float32)
+        self.scene_widget.setup_camera(45.0, bounds, center)
+
+    def _toggle_paths(self) -> None:
+        """按钮/快捷键共用的路径开关（S7b-E：焦点不可靠时用按钮）。"""
+        self.show_paths = not self.show_paths
+        print(f"[HUD] Show paths: {self.show_paths}")
 
     def _color_for_type(self, drone_type: str):
         return self.drone_color_map.get(drone_type, (0.7, 0.7, 0.7))
@@ -293,13 +782,6 @@ class Open3DDisplay:
         active = [d for d in drones if not d.destroyed]
         tc = {t: sum(1 for d in active if d.drone_type == t) for t in self.drone_color_map}
 
-        # EW 状态
-        ew_active = any(getattr(d, "jamming_active", False) for d in drones
-                        if d.drone_type == "EWDrone" and d.is_alive())
-        jammed_count = sum(1 for d in drones
-                           if d.drone_type not in self.offensive_types
-                           and getattr(d, "_ew_jammed", False) and d.is_alive())
-
         # FPS + 时间
         fps_str = f"{self._fps_current:5.1f}"
         mins = int(self._sim_elapsed // 60)
@@ -314,21 +796,25 @@ class Open3DDisplay:
         labels["title"].text_color = self._hud_white
 
         # 进攻方行
-        off_parts = f"Attack: {tc['AttackDrone']}    Tank: {tc['TankDrone']}    ARD: {tc['AntiRadiationDrone']}    EW: {tc['EWDrone']}"
+        off_parts = f"Attack: {tc['AttackDrone']}    Tank: {tc['TankDrone']}    ARD: {tc['AntiRadiationDrone']}"
         labels["offense"].text = off_parts
         labels["offense"].text_color = self._hud_orange
 
         # 防守方行
-        def_parts = f"Scout: {tc['ScoutDrone']}    Inter: {tc['InterceptorDrone']}    AEW: {tc['AntiEWDrone']}"
+        def_parts = f"Scout: {tc['ScoutDrone']}    Inter: {tc['InterceptorDrone']}"
         labels["defense"].text = def_parts
         labels["defense"].text_color = self._hud_cyan
 
         # 状态行
-        ew_text = "ACTIVE" if ew_active else "none"
-        jam_text = str(jammed_count) if jammed_count > 0 else "none"
-        status_text = f"Offense: {sum(tc[t] for t in ['AttackDrone','TankDrone','AntiRadiationDrone','EWDrone'])}    Defense: {sum(tc[t] for t in ['ScoutDrone','InterceptorDrone','AntiEWDrone'])}    EW: {ew_text}    Jammed: {jam_text}"
+        status_text = f"Offense: {sum(tc[t] for t in ['AttackDrone','TankDrone','AntiRadiationDrone'])}    Defense: {sum(tc[t] for t in ['ScoutDrone','InterceptorDrone'])}"
         labels["status"].text = status_text
         labels["status"].text_color = self._hud_dim
+
+        # 雷达行（render=false 也显示）
+        _radars = getattr(self, "_pending_radars", []) or []
+        _alive = sum(1 for r in _radars if getattr(r, "is_alive", lambda: False)())
+        labels["radar"].text = f"Radar: {_alive}/{len(_radars)}"
+        labels["radar"].text_color = self._hud_red if _alive == 0 else self._hud_brown
 
         # 血量条行
         bar = self._bar_ascii(base_health)
@@ -341,12 +827,10 @@ class Open3DDisplay:
         else:
             labels["hp"].text_color = self._hud_red
 
-        # 图例行 - 进攻方
-        labels["legend_off"].text = "* Attack = purple    Tank = yellow    ARD = red    EW = blue"
+        # 图例行（已移除 EW/AEW 机型）
+        labels["legend_off"].text = "* Attack = purple    Tank = yellow    ARD = red"
         labels["legend_off"].text_color = self._hud_dim
-
-        # 图例行 - 防守方
-        labels["legend_def"].text = "+ Scout = green    Inter = cyan    AEW = orange"
+        labels["legend_def"].text = "+ Scout = green    Inter = cyan"
         labels["legend_def"].text_color = self._hud_dim
 
         # 控制行
@@ -386,18 +870,31 @@ class Open3DDisplay:
         if not self.is_open:
             return
 
+        # S7c/S7d：帧边界统一消费命令（pause 时由 main 直接调 process_commands）
+        self._last_drones = list(drones)
+        self.process_commands()
+        if not self.is_open:      # quit 命令已关窗
+            return
+
         if not self.map_initialized:
             self._init_map_data()
         if not self.static_objects_added:
             self._add_static_objects(base_position)
+        self._sync_radar_geoms()   # S9b-3：被摧毁的雷达锥体移除
 
-        # 清理每帧重建的动态几何体（轨迹、虚线等）
-        for name in list(self.dynamic_geometries):
-            try:
-                self.scene_widget.scene.remove_geometry(name)
-            except Exception:
-                pass
-        self.dynamic_geometries.clear()
+        self._frame_counter += 1
+        if self.minimal_mode:      # D2：只刷场景，不更新任何几何/HUD
+            return
+        rebuild = (self._frame_counter % self.geometry_update_every) == 0
+
+        # 清理每帧重建的动态几何体（轨迹、虚线等）——D1：只在重建帧清理，避免闪烁
+        if rebuild:
+            for name in list(self.dynamic_geometries):
+                try:
+                    self.scene_widget.scene.remove_geometry(name)
+                except Exception:
+                    pass
+            self.dynamic_geometries.clear()
 
         offensive = [d for d in drones if d.drone_type in self.offensive_types and not d.destroyed]
         defensive = [d for d in drones if d.drone_type not in self.offensive_types and not d.destroyed]
@@ -431,8 +928,8 @@ class Open3DDisplay:
             mat[:3, 3] = drone.position[:3]
             self.scene_widget.scene.set_geometry_transform(name, mat)
 
-            # 轨迹线（每帧重建）
-            if self.enable_trails and len(drone.trail) > 1:
+            # 轨迹线（D1：每 geometry_update_every 帧重建一次）
+            if rebuild and self.enable_trails and len(drone.trail) > 1:
                 trail_name = f"trail_{drone.name}"
                 # 先移除旧的几何体（忽略异常）
                 try:
@@ -447,8 +944,8 @@ class Open3DDisplay:
                     material_trail.base_color = trail_color + (1.0,)
                     self._safe_add_dynamic_geometry(trail_name, path, material_trail)
 
-            # 虚线连线（仅防守方）
-            if self.enable_dashed_lines and drone in defensive:
+            # 虚线连线（仅防守方；D1 同上）
+            if rebuild and self.enable_dashed_lines and drone in defensive:
                 target = getattr(drone, "_assigned_target", None)
                 if target is not None and hasattr(target, "position") and target.is_alive():
                     dash = create_dashed_line(drone.position, target.position, color=(1.0, 0.8, 0.0))
@@ -461,6 +958,22 @@ class Open3DDisplay:
             # 可选：计算最近敌人距离（用于 HUD）
             enemies = defensive if drone in offensive else offensive
             self._nearest_enemy_distance(drone, enemies)
+
+        # S7a：CBS 规划路径（T 键开关；只在 rebuild 帧画）
+        if rebuild and self.show_paths:
+            for d in defensive:
+                path = getattr(d, "_cbs_path", None)
+                if not path or len(path) < 2:
+                    continue
+                if len(path) > 80:
+                    step = max(1, (len(path) + 79) // 80)   # 抽稀到 <=80 点
+                    path = path[::step]
+                line = create_path_line(path, color=(1.0, 0.85, 0.2))
+                if line is not None:
+                    mat = self.rendering.MaterialRecord()
+                    mat.shader = "unlitLine"
+                    mat.base_color = (1.0, 0.85, 0.2, 1.0)
+                    self._safe_add_dynamic_geometry(f"cbspath_{d.name}", line, mat)
 
         # ===== 2. 清理不再存活的无人机几何体 =====
         for geom_name in list(self.drone_geoms.keys()):

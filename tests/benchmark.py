@@ -30,15 +30,12 @@ from utils.map_loader import generate_buildings
 from utils.map_grid import MapGrid
 from drones.factory import (
     create_attack_drone,
-    create_anti_ew_drone,
     create_anti_radiation_drone,
     create_drone_team,
-    create_ew_drone,
     create_interceptor_drone,
     create_scout_drone,
     create_tank_drone,
 )
-import numpy as np
 
 
 def load_config(config_path: Path) -> Dict[str, Any]:
@@ -89,9 +86,9 @@ def build_map_grid(config: Dict[str, Any]) -> MapGrid:
 def spawn_random_drone(
     config: Dict[str, Any], drones: List[Any],
     max_offensive: int = 80,
-    ard_prob: float = 0.15, ew_prob: float = 0.10,
+    ard_prob: float = 0.15,
 ) -> None:
-    """随机生成进攻方（含 4 种机型：Attack/Tank/ARD/EW）。"""
+    """随机生成进攻方（含 3 种机型：Attack/Tank/ARD）。"""
     offensive = [d for d in drones if is_offensive(d) and d.is_alive()]
     if len(offensive) >= max_offensive:
         return
@@ -104,9 +101,6 @@ def spawn_random_drone(
         if roll < ard_prob:
             name = f"AntiRad-{random.randint(1000, 9999)}"
             create_anti_radiation_drone(name, position, config, drones)
-        elif roll < ard_prob + ew_prob:
-            name = f"EW-{random.randint(1000, 9999)}"
-            create_ew_drone(name, position, config, drones)
         else:
             drone_type = random.choice(["attack", "tank"])
             name = f"{drone_type.capitalize()}-{random.randint(1000, 9999)}"
@@ -116,8 +110,8 @@ def spawn_random_drone(
                 create_tank_drone(name, position, config, drones)
 
 
-def balance_defenders(config: Dict[str, Any], drones: List[Any], anti_ew_prob: float = 0.15) -> None:
-    """平衡防守方数量（Scout/Interceptor/AntiEW 三种）。"""
+def balance_defenders(config: Dict[str, Any], drones: List[Any]) -> None:
+    """平衡防守方数量（Scout/Interceptor 两种）。"""
     offensive = [d for d in drones if is_offensive(d) and d.is_alive()]
     defensive = [d for d in drones if not is_offensive(d) and d.is_alive()]
     need = max(0, len(offensive) - len(defensive))
@@ -127,16 +121,12 @@ def balance_defenders(config: Dict[str, Any], drones: List[Any], anti_ew_prob: f
     base_pos = config.get("base", {}).get("position", [0.0, 0.0, 0.0])
 
     for _ in range(need):
-        if random.random() < anti_ew_prob:
-            name = f"AntiEW-{random.randint(1000, 9999)}"
-            create_anti_ew_drone(name, base_pos, config, drones)
+        drone_type = random.choice(["scout", "interceptor"])
+        name = f"{drone_type.capitalize()}-{random.randint(1000, 9999)}"
+        if drone_type == "scout":
+            create_scout_drone(name, base_pos, config, drones)
         else:
-            drone_type = random.choice(["scout", "interceptor"])
-            name = f"{drone_type.capitalize()}-{random.randint(1000, 9999)}"
-            if drone_type == "scout":
-                create_scout_drone(name, base_pos, config, drones)
-            else:
-                create_interceptor_drone(name, base_pos, config, drones)
+            create_interceptor_drone(name, base_pos, config, drones)
 
 
 def bootstrap_large_swarm(
@@ -145,10 +135,10 @@ def bootstrap_large_swarm(
     offensive_count: int,
     defensive_count: int,
 ) -> None:
-    """初始化大规模蜂群（7 种机型混编）。
+    """初始化大规模蜂群（5 种机型混编）。
 
-    进攻方配比: 40% Attack, 30% Tank, 18% ARD, 12% EW
-    防守方配比: 40% Scout, 40% Interceptor, 20% AntiEW
+    进攻方配比: 45% Attack, 33% Tank, 22% ARD
+    防守方配比: 50% Scout, 50% Interceptor
     """
     existing_off = sum(1 for d in drones if is_offensive(d) and d.is_alive())
     existing_def = sum(1 for d in drones if not is_offensive(d) and d.is_alive())
@@ -164,10 +154,8 @@ def bootstrap_large_swarm(
             off_types.append("attack")
         elif ratio < 0.70:
             off_types.append("tank")
-        elif ratio < 0.88:
-            off_types.append("ard")
         else:
-            off_types.append("ew")
+            off_types.append("ard")
 
     for idx, dtype in enumerate(off_types):
         x = random.uniform(-480, -100)
@@ -179,8 +167,6 @@ def bootstrap_large_swarm(
             create_tank_drone(f"Tank-B-{idx:03d}", [x, y, z], config, drones)
         elif dtype == "ard":
             create_anti_radiation_drone(f"AntiRad-B-{idx:03d}", [x, y, z], config, drones)
-        elif dtype == "ew":
-            create_ew_drone(f"EW-B-{idx:03d}", [x, y, z], config, drones)
 
     # 防守方：按比例分配 3 种机型
     def_types: list = []
@@ -188,10 +174,8 @@ def bootstrap_large_swarm(
         ratio = i / max(add_def, 1)
         if ratio < 0.40:
             def_types.append("scout")
-        elif ratio < 0.80:
-            def_types.append("interceptor")
         else:
-            def_types.append("anti_ew")
+            def_types.append("interceptor")
 
     for idx, dtype in enumerate(def_types):
         x = random.uniform(-80, 80)
@@ -201,8 +185,6 @@ def bootstrap_large_swarm(
             create_scout_drone(f"Scout-B-{idx:03d}", [x, y, z], config, drones)
         elif dtype == "interceptor":
             create_interceptor_drone(f"Interceptor-B-{idx:03d}", [x, y, z], config, drones)
-        elif dtype == "anti_ew":
-            create_anti_ew_drone(f"AntiEW-B-{idx:03d}", [x, y, z], config, drones)
 
 
 def update_strategy_and_measure(
@@ -213,56 +195,13 @@ def update_strategy_and_measure(
     cbs_eval_max_agents: int,
     enable_pathplan: bool,
     prev_assignment: Optional[Dict[str, Optional[str]]] = None,
-    ew_disabled_set: Optional[set] = None,
 ) -> Dict[str, Any]:
     """执行一帧追逐/分配策略并测量性能。
 
-    新增 EW/ARD/AntiEW 行为与多维指标，保持最小化改动。
+    保留 ARD 自毁与多维指标。
     """
     offensive = [d for d in alive_drones if is_offensive(d) and d.is_alive()]
     defensive = [d for d in alive_drones if not is_offensive(d) and d.is_alive()]
-
-    # ── EW 干扰检测 ──
-    ew_active = 0
-    defenders_jammed = 0
-    ew_disabled_this_frame = 0
-    jammed_mask = np.zeros(len(defensive), dtype=bool)
-
-    # 收集活跃 EW + AntiEW
-    ew_drones = [
-        d for d in offensive
-        if d.drone_type == "EWDrone" and getattr(d, "jamming_active", False) and d.is_alive()
-    ]
-    anti_ew_drones = [
-        d for d in defensive
-        if d.drone_type == "AntiEWDrone" and d.is_alive()
-    ]
-
-    ew_active = len(ew_drones)
-
-    # EW 干扰：标记范围内的防守方（AntiEW 免疫）
-    if ew_drones:
-        for i, defender in enumerate(defensive):
-            if defender.drone_type == "AntiEWDrone":
-                continue
-            for ew in ew_drones:
-                jamming_radius = getattr(ew, "jamming_radius", 200.0)
-                dist = sum((p - q) ** 2 for p, q in zip(defender.position, ew.position)) ** 0.5
-                if dist <= jamming_radius:
-                    jammed_mask[i] = True
-                    defenders_jammed += 1
-                    break
-
-    # AntiEW 关停 EW：靠近则永久关闭干扰
-    for aew in anti_ew_drones:
-        disruption_radius = getattr(aew, "disruption_radius", 80.0)
-        for ew in ew_drones:
-            if not getattr(ew, "jamming_active", False):
-                continue
-            dist = sum((p - q) ** 2 for p, q in zip(aew.position, ew.position)) ** 0.5
-            if dist <= disruption_radius:
-                ew.disable_jamming()
-                ew_disabled_this_frame += 1
 
     # ── ARD 自毁检测 ──
     ard_self_destructs = 0
@@ -296,7 +235,6 @@ def update_strategy_and_measure(
                 offensive,
                 config=assignment_cfg,
                 map_grid=map_grid,
-                jammed_mask=jammed_mask if jammed_mask.any() else None,
             )
         except RuntimeError as exc:
             if "did not converge" in str(exc):
@@ -307,8 +245,7 @@ def update_strategy_and_measure(
                 try:
                     assignment = greedy_assignment(
                         defensive, offensive, config=retry_cfg, map_grid=map_grid,
-                        jammed_mask=jammed_mask if jammed_mask.any() else None,
-                    )
+                            )
                 except RuntimeError:
                     assignment = _fallback_assignment(defensive, offensive)
             else:
@@ -386,12 +323,6 @@ def update_strategy_and_measure(
         for defender in defensive:
             defender.set_velocity([0.0, 0.0, 0.0])
 
-    # ── 被干扰防守方减速 ──
-    for i, defender in enumerate(defensive):
-        if jammed_mask[i]:
-            vel = getattr(defender, "velocity", [0.0, 0.0, 0.0])
-            defender.set_velocity([v * 0.3 for v in vel])
-
     unassigned = sum(1 for v in assignment.values() if v is None)
     total_defenders = len(defensive) if defensive else 1
 
@@ -403,9 +334,6 @@ def update_strategy_and_measure(
         "pathplan_success": float(pathplan_success),
         "assigned_pairs": float(assigned_pairs),
         # 新增指标
-        "ew_active": float(ew_active),
-        "defenders_jammed": float(defenders_jammed),
-        "ew_disabled": float(ew_disabled_this_frame),
         "ard_self_destructs": float(ard_self_destructs),
         "reassignments": float(reassignments),
         "unassigned_ratio": unassigned / max(total_defenders, 1),
@@ -453,9 +381,6 @@ def evaluate_once(
     total_assigned_pairs = 0.0
 
     # 新增跟踪
-    ew_active_samples: List[float] = []
-    defenders_jammed_samples: List[float] = []
-    ew_disabled_total = 0.0
     ard_self_destructs_total = 0.0
     reassignment_total = 0.0
     unassigned_samples: List[float] = []
@@ -516,9 +441,6 @@ def evaluate_once(
             total_assigned_pairs += strategy_metrics["assigned_pairs"]
 
             # 记录新增指标
-            ew_active_samples.append(strategy_metrics["ew_active"])
-            defenders_jammed_samples.append(strategy_metrics["defenders_jammed"])
-            ew_disabled_total += strategy_metrics["ew_disabled"]
             ard_self_destructs_total += strategy_metrics["ard_self_destructs"]
             reassignment_total += strategy_metrics["reassignments"]
             unassigned_samples.append(strategy_metrics["unassigned_ratio"])
@@ -581,9 +503,6 @@ def evaluate_once(
             total_assigned_pairs / max(pathplan_call_count, 1)
         ),
         # 新增指标
-        "ew_active_avg": mean(ew_active_samples) if ew_active_samples else 0.0,
-        "defenders_jammed_avg": mean(defenders_jammed_samples) if defenders_jammed_samples else 0.0,
-        "ew_disabled_total": ew_disabled_total,
         "ard_self_destructs_total": ard_self_destructs_total,
         "reassignment_rate": (
             reassignment_total / max(total_assigned_pairs, 1.0)
@@ -620,9 +539,6 @@ def aggregate_results(runs: List[Dict[str, Any]]) -> Dict[str, Any]:
         "pathplan_avg_agents",
         "pathplan_success_rate",
         "avg_assigned_pairs_per_frame",
-        "ew_active_avg",
-        "defenders_jammed_avg",
-        "ew_disabled_total",
         "ard_self_destructs_total",
         "reassignment_rate",
         "unassigned_defender_ratio",
@@ -656,8 +572,7 @@ def print_run(idx: int, result: Dict[str, Any]) -> None:
         f"reassign={result['reassignment_rate']*100.0:.1f}%"
     )
     print(
-        f"       EW: active={result['ew_active_avg']:.1f} jammed={result['defenders_jammed_avg']:.1f} "
-        f"disabled={result['ew_disabled_total']:.0f} ARD={result['ard_self_destructs_total']:.0f} "
+        f"       ARD={result['ard_self_destructs_total']:.0f} "
         f"unassigned={result['unassigned_defender_ratio']*100.0:.1f}%"
     )
 
@@ -746,18 +661,6 @@ def run_evaluation(
         f"{summary['pathplan_success_rate_avg']*100.0:.2f}%/"
         f"{summary['pathplan_success_rate_min']*100.0:.2f}%/"
         f"{summary['pathplan_success_rate_max']*100.0:.2f}%"
-    )
-    print(
-        "ew_active_avg(avg/min/max)="
-        f"{summary['ew_active_avg_avg']:.2f}/"
-        f"{summary['ew_active_avg_min']:.2f}/"
-        f"{summary['ew_active_avg_max']:.2f}"
-    )
-    print(
-        "defenders_jammed_avg(avg/min/max)="
-        f"{summary['defenders_jammed_avg_avg']:.2f}/"
-        f"{summary['defenders_jammed_avg_min']:.2f}/"
-        f"{summary['defenders_jammed_avg_max']:.2f}"
     )
     print(
         "reassignment_rate(avg/min/max)="

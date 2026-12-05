@@ -1,0 +1,22 @@
+# 废墟街区特写（展示用，不跑基线）
+scene:
+  name: ruined
+  display_only: true
+  scale_auto: true
+visual:
+  background_backend: model
+  background_asset: Data/maps/city_ruined.glb
+  background_extent: 1000
+  ground_mode: model
+  ground_z: 9.2
+simulation:
+  max_offensive: 50
+  spawn_interval_min: 0.2
+  spawn_interval_max: 0.5
+defense:
+  ratio_below_min: 1.0
+  ratio_below_max: 1.2
+  ratio_above_min: 1.2
+  ratio_above_max: 1.4
+  replenish_interval: 1.2
+  max_spawn_per_tick: 12

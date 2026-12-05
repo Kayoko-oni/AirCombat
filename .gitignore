@@ -217,3 +217,6 @@ CMakeCache.txt
 CMakeFiles/
 Makefile
 cmake_install.cmake
+
+# S8b-1: 3D 场景资产不入库（体积大）
+Data/maps/*.glb

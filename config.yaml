@@ -3,6 +3,9 @@ map:
   height: 1000
   center: [0, 0, 0]
   path_cell_size: 5.0       # 规划网格分辨率（米）
+  # S2：地图归一化与净空（E3 + E1）
+  z_offset: 0.0             # 模型底面相对世界 z=0 的偏移
+  min_obstacle_height: 2.0  # 低于"地面 + 该净空"的体素视为空地
   buildings:
     # 建筑生成相关配置：支持配置生成数量区间、是否避免 XY 平面重叠、缓冲距离等
     count_min: 180
@@ -13,23 +16,26 @@ map:
   # TODO: 添加边界定义和障碍物
 base:
   health: 500.0
-  position: [-10, -25, 0]
+  position: [10, 50, 0]
   collision_radius: 12.5
 
 simulation:
   fps: 30
   duration: 300
   min_flight_altitude: 5.0   # 最低离地高度（米）
+  collision_min_distance: 0.5   # S6.10：碰撞判定距离（原 8.0）
   enable_trails: false       # 轨迹线每帧重建，长时间运行建议关闭
   # 0 表示无限运行时间，直到手动关闭程序
   # TODO: 添加暂停/恢复控制和保存/加载状态
 
   # 生成新进攻无人机的时间间隔（秒），仿真可通过调大这两个值实现小规模测试
   # 为了默认方便调试，默认间隔设置为较大值，减少场景密度
+  spawn_band: [560, 590, 580]   # S8b-2：城外出生态
   spawn_interval_min: 0.2
   spawn_interval_max: 0.5
   # 最大同时存在的进攻方数量（用于限制自动生成）
   max_offensive: 50
+  anti_radiation_spawn_prob: 0.20   # S9c-1：ARD 出现概率定稿 0.20
   # 进攻方初始化高度分布（低空+高空）
   offensive_spawn_z_low_min: 5.0
   offensive_spawn_z_low_max: 30.0
@@ -68,6 +74,7 @@ assignment:
 
   communication_range: 364 # 通信参数
   max_operational_distance: 1200.0
+  distance_weight: 1200.0   # S6.12-B：与归一化配套（旧值 1.0，等价）
   response_distance_weight: 0.5
   response_energy_weight: 0.35
   response_health_weight: 0.15
@@ -80,12 +87,12 @@ assignment:
   feasibility_weight: 12.2295
   attention_weight: 19.0321
   non_responder_penalty: 34.941
-  sticky_assignment_bonus: 10.1291
-  reassignment_penalty: 2.5058
+  sticky_assignment_bonus: 10.1291   # S6.12-C 已否决，恢复原值（D-034）
+  reassignment_penalty: 2.5058       # S6.12-C 已否决，恢复原值（D-034）
 
   # 高度权重距离配置
   height_weight: 1.5
-  use_geographic_coords: true
+  use_geographic_coords: false   # S6.12-A：位置就是本地米，不再当经纬度解析
   geo_origin_lat: 30.1234 # 局部坐标原点（用于地理坐标转换）
   geo_origin_lon: 120.5678
   geo_origin_alt: 15.0
@@ -134,15 +141,43 @@ drones:
     battery: 270.0
     speed: 10.0
     health: 45.0
-    attack_power: 0.0
-  ew:
-    battery: 300.0
-    speed: 8.0
-    health: 40.0
-    attack_power: 15.0
-  anti_ew:
-    battery: 180.0
-    speed: 15.0
-    health: 60.0
-    attack_power: 5.0
+    attack_power: 25.0      # S5b：对雷达/基地的撞击伤害
+    attack_radius: 15.0     # S5b：撞击雷达的判定半径（米）
 
+visual:
+  # S1：可视化稳定性
+  background_backend: model                        # S8b-2：切换 city.glb（多材质）
+  background_asset: Data/maps/city.glb             # S8b-2：训练场景
+  background_extent: 1000                             # S8b-1：归一化目标最长边（米）
+  ground_z: 6.2                                      # S9b：city 地面高度
+  ground_mode: model                                 # S9b：city 用模型地面（不再画灰板）
+  enable_trails: false
+  enable_dashed_lines: false     # D3：原 main.py 硬编码 True，改为读配置
+  geometry_update_every: 4       # D1：轨迹/虚线每 N 帧重建一次
+  minimal_mode: false            # D2：true 时只刷场景，不更新几何/HUD
+
+defense:
+  # S3（C1 + C3）：补员节流与比例区间采样
+  ratio_below_probability: 0.70
+  ratio_below_min: 0.30
+  ratio_below_max: 0.45
+  ratio_above_min: 0.45
+  ratio_above_max: 0.55
+  replenish_interval: 2.5
+  max_spawn_per_tick: 6
+  patrol_radius: 120.0            # S9b：无目标防守方巡逻半径
+  local_intercept_radius: 250.0   # S9b：无目标防守方近距拦截半径
+  scout_ratio_when_all_radars_down: 0.20   # S6a：雷达全毁时的侦察机比例
+  scout_detect_radius: 500.0               # S6a：侦察机探测半径（米）
+
+radar:
+  # S5a：地面雷达设施（本阶段只部署，不接探测/渲染）
+  count: 2
+  health: 200.0
+  detect_radius: 700.0      # S6 才用
+  render: true              # S6b：红色四棱锥渲染
+  base_distance_min: 150.0
+  base_distance_max: 450.0
+  min_separation: 400.0
+  candidate_samples: 600
+  placement_seed: 20261203   # D-009：雷达布局用独立 RNG

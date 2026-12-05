@@ -1,0 +1,30 @@
+# 海岸展示（半海半陆，展示用，不跑基线）
+scene:
+  name: coast
+  description: 海岸展示（半海半陆，展示用）
+  display_only: true
+  scale_auto: true
+  surface_placement: true
+  auto_alt: false
+visual:
+  background_backend: model
+  background_asset: Data/maps/coast.glb
+  background_extent: 800
+  ground_mode: none
+  ground_z: 0
+  water: true
+  terrain_skirt: true
+  water_level: 0.0
+  water_extent: 1200
+simulation:
+  max_offensive: 50
+  spawn_interval_min: 0.2
+  spawn_interval_max: 0.5
+  spawn_altitude: [100, 160]
+defense:
+  ratio_below_min: 0.6
+  ratio_below_max: 0.75
+  ratio_above_min: 0.75
+  ratio_above_max: 0.9
+  replenish_interval: 1.8
+  max_spawn_per_tick: 8

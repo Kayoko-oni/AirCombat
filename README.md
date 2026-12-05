@@ -2,6 +2,21 @@
 
 AirCombat 是一个基于 Open3D 的无人机集群攻防仿真框架，支持多类型无人机、自动追逐行为、碰撞检测和实时3D可视化。
 
+## 快速开始（2026-12-05 提交版）
+
+```bash
+cd AirCombat
+./run_gui.sh                         # city 训练场景（强制独显）
+AIRCOMBAT_SCENE=ruined ./run_gui.sh  # 废墟展示
+AIRCOMBAT_SCENE=coast  ./run_gui.sh  # 海岸展示
+```
+
+- 场景资产（`Data/maps/*.glb`，约 222 MB）已随仓库提交；三个模型的许可与来源见 `SETUP.md`。
+- 命令栏：`help / paths / pause / resume / stats / quit`；`R` 重置、`P` 暂停、`T` 路径。
+- headless 评估：`$PY tools/eval_baseline.py --seeds 1000-1019 --repeats 3 --seconds 40 --out out.json`
+- 当前基线：**v6 = 651.10 ± 40.04**（`aircombat_notes/guide/baseline_v6.json`）。
+- 环境/依赖/用法见 `SETUP.md`；详细改动与已知问题见 `aircombat_notes/FINAL_REPORT.md`。
+
 ## 功能特性
 
 - **多类型无人机**：

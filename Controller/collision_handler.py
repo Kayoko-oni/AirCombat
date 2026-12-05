@@ -4,7 +4,7 @@ from drones.base_drone import BaseDrone
 from utils.geometry import distance
 
 # 进攻方类型集合（供多处使用）
-_OFFENSIVE_TYPES = {"AttackDrone", "TankDrone", "AntiRadiationDrone", "EWDrone"}
+_OFFENSIVE_TYPES = {"AttackDrone", "TankDrone", "AntiRadiationDrone"}
 
 def is_offensive_type(drone_type: str) -> bool:
     """判断是否为进攻方类型。"""

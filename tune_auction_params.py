@@ -112,8 +112,8 @@ def _evaluate_one(params_norm: np.ndarray) -> float:
     ard_timer = 0.0
 
     # 用 name 统计击杀，避免 Python id() 复用 bug
-    attacker_types = {"AttackDrone", "TankDrone", "AntiRadiationDrone", "EWDrone"}
-    defender_types = {"ScoutDrone", "InterceptorDrone", "AntiEWDrone"}
+    attacker_types = {"AttackDrone", "TankDrone", "AntiRadiationDrone"}
+    defender_types = {"ScoutDrone", "InterceptorDrone"}
     killed_attackers: set = set()
     killed_defenders: set = set()
 
@@ -169,10 +169,6 @@ def _evaluate_one(params_norm: np.ndarray) -> float:
                 alive, base_pos, sim._ASSIGNMENT_CONFIG,
                 map_grid=None, base_position=base_pos,
             )
-
-            # EW/AntiEW 生成（注意：必须传 drones 而非 alive，
-            # 否则 AntiEW 被添加到临时列表，下一帧丢失 → 无限循环生成）
-            sim._spawn_anti_ew_if_needed(config, drones, base_pos)
 
             # 移动
             for d in alive:

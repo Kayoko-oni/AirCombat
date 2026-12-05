@@ -12,20 +12,44 @@ from Controller.collision_handler import detect_collisions, resolve_collisions, 
 from drones.offensive.attack_drone import AttackDrone
 from drones.offensive.tank_drone import TankDrone
 from drones.offensive.anti_radiation_drone import AntiRadiationDrone
-from drones.offensive.ew_drone import EWDrone
 from drones.defensive.scout_drone import ScoutDrone
 from drones.defensive.interceptor_drone import InterceptorDrone
-from drones.defensive.anti_ew_drone import AntiEWDrone
 from drones.factory import (
     create_drone_team, create_attack_drone, create_tank_drone,
-    create_anti_radiation_drone, create_ew_drone, create_anti_ew_drone,
+    create_anti_radiation_drone,
     create_interceptor_drone, create_scout_drone,
 )
-from Controller.single_control import chase_target, chase_point, move_drone, PathFollower
+from Controller.single_control import chase_target, chase_point, move_drone, PathFollower, _AVOID_STATS
 from utils.logger import get_logger
 from base.base_manager import BaseManager
+from base.radar_facility import build_radars, alive_radars, pick_radar_target, RadarFacility
 
 LOGGER = get_logger(__name__)
+
+# S6.9a：每局清零的击杀统计（评估器读 run_simulation 的返回值）
+_KILL_STATS = {"attacker": 0, "defender": 0}
+
+# ── S5a：地面雷达设施（本阶段只部署与访问，不接探测/渲染/ARD）──
+_RADARS: list = []
+
+
+def init_radars(config: dict, map_grid=None, base_position=None, surface=None) -> list:
+    """每局重建雷达部署；雷达只落在基地 150–450 m 的空地上（有 surface 时按地表）。"""
+    global _RADARS
+    base = base_position or config.get("base", {}).get("position", [0.0, 0.0, 0.0])
+    water = float(((config.get("visual") or {}).get("water_level")) or 0.0)
+    _RADARS = build_radars(config, base, map_grid=map_grid, surface=surface, water_level=water)
+    LOGGER.info("Radars deployed: %s",
+                [f"{r.name}@{[round(v, 1) for v in r.position[:2]]}" for r in _RADARS])
+    return _RADARS
+
+
+def get_radars() -> list:
+    return _RADARS
+
+
+def _alive_radar_list() -> list:
+    return alive_radars(_RADARS)
 
 # ======================================================================
 # Open3D 0.19 的 Filament GUI 在 Wayland 下创建窗口会段错误：
@@ -110,10 +134,230 @@ except Exception as exc:
     LOGGER.warning("Open3D visualization not available: %s", exc)
 
 
+def _deep_merge(base: dict, overlay: dict) -> dict:
+    """递归合并：dict 逐键合并，其它类型直接覆盖（返回新 dict，不改入参）。"""
+    out = dict(base)
+    for key, value in overlay.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+# S8b-4c：场景补丁必须显式包含这些键（防止参数串用/漏写）
+_SCENE_REQUIRED = (
+    ("scene", "name"),
+    ("visual", "background_backend"),
+    ("visual", "background_asset"),
+    ("visual", "background_extent"),
+    ("base", "position"),
+    ("simulation", "spawn_band"),
+    ("simulation", "spawn_altitude"),
+)
+
+
+def _get_path(data: dict, path: tuple):
+    cur = data
+    for key in path:
+        if not isinstance(cur, dict) or key not in cur:
+            return None
+        cur = cur[key]
+    return cur
+
+
+_SCENE_LOGGED = False
+
+
+_SCENE_REQUIRED_BASE = (("scene", "name"),
+                        ("visual", "background_backend"),
+                        ("visual", "background_asset"),
+                        ("visual", "background_extent"))
+
+
+def _missing_scene_keys(overlay: dict) -> list:
+    scene = overlay.get("scene") or {}
+    required = list(_SCENE_REQUIRED_BASE)
+    if not scene.get("scale_auto"):
+        required += [("base", "position"), ("simulation", "spawn_band"),
+                     ("simulation", "spawn_altitude")]
+    return [".".join(p) for p in required if _get_path(overlay, p) is None]
+
+
 def load_config(path: Path) -> dict:
-    """加载 YAML 配置文件"""
+    """加载 YAML 配置；若设置 AIRCOMBAT_SCENE，则校验并叠加 scenes/<name>.yaml。"""
     with path.open("r", encoding="utf-8") as handle:
-        return yaml.safe_load(handle)
+        config = yaml.safe_load(handle) or {}
+    scene = os.environ.get("AIRCOMBAT_SCENE", "").strip()
+    if scene:
+        overlay_path = path.parent / "scenes" / f"{scene}.yaml"
+        if not overlay_path.exists():
+            raise FileNotFoundError(
+                f"AIRCOMBAT_SCENE={scene!r} but overlay not found: {overlay_path}")
+        with overlay_path.open("r", encoding="utf-8") as handle:
+            overlay = yaml.safe_load(handle) or {}
+        missing = _missing_scene_keys(overlay)
+        if missing:
+            raise ValueError(
+                f"scene overlay {overlay_path} missing required keys: {', '.join(missing)}")
+        config = _deep_merge(config, overlay)
+        global _SCENE_LOGGED   # S8b-4c-1：一个进程只打印一次
+        if not _SCENE_LOGGED:
+            _SCENE_LOGGED = True
+            if (config.get("scene") or {}).get("scale_auto"):
+                LOGGER.info("[Scene] name=%s asset=%s extent=%s scale_auto=True",
+                            config.get("scene", {}).get("name"),
+                            config.get("visual", {}).get("background_asset"),
+                            config.get("visual", {}).get("background_extent"))
+            else:
+                LOGGER.info("[Scene] name=%s asset=%s extent=%s base=%s spawn_band=%s spawn_altitude=%s",
+                            config.get("scene", {}).get("name"),
+                            config.get("visual", {}).get("background_asset"),
+                            config.get("visual", {}).get("background_extent"),
+                            config.get("base", {}).get("position"),
+                            config.get("simulation", {}).get("spawn_band"),
+                            config.get("simulation", {}).get("spawn_altitude"))
+    return config
+
+
+def _find_free_near(grid, cx, cy, max_r, clearance: int = 1):
+    """在 max_r 内找离 (cx, cy) 最近的无障碍格；clearance=1 要求 3×3 全空，0 只看本格。"""
+    if grid is None:
+        return (cx, cy)
+    try:
+        gx0, gy0 = grid.world_to_grid(cx, cy)
+        cell = float(grid.cell_size)
+        r_cells = int(max_r / cell) + 1
+        best, best_d2 = None, None
+        for dx in range(-r_cells, r_cells + 1):
+            for dy in range(-r_cells, r_cells + 1):
+                gx, gy = gx0 + dx, gy0 + dy
+                if not (0 <= gx < grid.width and 0 <= gy < grid.height):
+                    continue
+                free = True
+                if clearance and clearance > 0:
+                    for nx in (gx - 1, gx, gx + 1):
+                        for ny in (gy - 1, gy, gy + 1):
+                            if (0 <= nx < grid.width and 0 <= ny < grid.height
+                                    and grid.is_grid_occupied(nx, ny)):
+                                free = False
+                                break
+                        if not free:
+                            break
+                else:
+                    free = not grid.is_grid_occupied(gx, gy)
+                if not free:
+                    continue
+                x, y = grid.grid_to_world(gx, gy)
+                d2 = (float(x) - cx) ** 2 + (float(y) - cy) ** 2
+                if best is None or d2 < best_d2:
+                    best, best_d2 = (float(x), float(y)), d2
+        if best is None or best_d2 is None or best_d2 > max_r ** 2:
+            return (cx, cy)
+        return best
+    except Exception:
+        return (cx, cy)
+
+
+def _apply_scene_scale(config: dict, grid, base_manager, surface=None) -> None:
+    """S8b-4f：按背景尺度自动生成基地/出生带/雷达距离/出生高度（scene.scale_auto）。"""
+    scene = config.get("scene") or {}
+    if not scene.get("scale_auto"):
+        return
+    extent = float((config.get("visual") or {}).get("background_extent", 1000.0) or 1000.0)
+    sim_cfg = config.setdefault("simulation", {})
+    # 1) 用障碍格的世界 bbox（而不是 extent/2）
+    xmin = xmax = ymin = ymax = None
+    try:
+        idx = grid.obstacle_grid.nonzero()
+        if len(idx[0]):
+            gx0, gx1 = int(idx[0].min()), int(idx[0].max())
+            gy0, gy1 = int(idx[1].min()), int(idx[1].max())
+            xmin, ymin = grid.grid_to_world(gx0, gy0)
+            xmax, ymax = grid.grid_to_world(gx1, gy1)
+    except Exception:
+        xmin = xmax = ymin = ymax = None
+    if xmin is None:   # 没有障碍格时退回以中心为单位的方框
+        half = 0.5 * extent
+        xmin, xmax, ymin, ymax = -half, half, -half, half
+    cx, cy = (xmin + xmax) / 2.0, (ymin + ymax) / 2.0
+    hx, hy = (xmax - xmin) / 2.0, (ymax - ymin) / 2.0
+    r_small = max(1.0, min(hx, hy))
+
+    # 2) 基地：surface_placement 优先按地形表面；auto_base=false 保留显式坐标；否则找空地
+    R = extent / 2.0
+    auto_base = bool(scene.get("auto_base", True))
+    ground_z = float(((config.get("visual") or {}).get("ground_z")) or 0.0)
+    if bool(scene.get("surface_placement", False)) and surface is not None and surface.valid:
+        water = float(((config.get("visual") or {}).get("water_level")) or 0.0)
+        up_thr = math.cos(math.radians(30.0))
+        bx = by = bz = None
+        best_d2 = None
+        for gx in range(surface.w):
+            for gy in range(surface.h):
+                hz = float(surface.max_z[gx, gy])
+                if hz <= water + 2.0:
+                    continue
+                if float(surface.normal_up[gx, gy]) < up_thr:
+                    continue
+                # S9b-3 修复：整格在水面以上，且格内高差 <=4 m（避免悬崖/水边悬空）
+                if float(surface.min_z[gx, gy]) <= water + 2.0:
+                    continue
+                if float(surface.max_z[gx, gy]) - float(surface.min_z[gx, gy]) > 4.0:
+                    continue
+                hz = 0.5 * (float(surface.max_z[gx, gy]) + float(surface.min_z[gx, gy]))
+                x = surface.min_x + (gx + 0.5) * surface.cell
+                y = surface.min_y + (gy + 0.5) * surface.cell
+                d2 = (x - cx) ** 2 + (y - cy) ** 2
+                if best_d2 is None or d2 < best_d2:
+                    best_d2, bx, by, bz = d2, x, y, hz
+        if bx is not None:
+            config.setdefault("base", {})["position"] = [bx, by, bz]
+            if base_manager is not None:
+                base_manager.position = [bx, by, bz]
+            LOGGER.info("[SceneScale] base_surface=[%.1f, %.1f, %.1f] normal=%.2f",
+                        bx, by, bz, float(surface.normal_up_at(bx, by)))
+            auto_base = False
+    if auto_base:
+        bx, by = cx, cy
+        for _frac in (0.1, 0.2, 0.4, 0.8, 1.0):
+            bx, by = _find_free_near(grid, cx, cy, _frac * R, clearance=0)
+            if (bx, by) != (cx, cy):
+                break
+        config.setdefault("base", {})["position"] = [bx, by, ground_z]
+        if base_manager is not None:
+            base_manager.position = [bx, by, ground_z]
+    else:
+        _bp = list((config.get("base") or {}).get("position", [0.0, 0.0, 0.0]))
+        bx, by = float(_bp[0]), float(_bp[1])
+        if base_manager is not None:
+            base_manager.position = list(_bp)
+
+    # 3) 出生带：bbox 外 margin~2*margin 的一圈
+    margin = 0.03 * extent
+    sim_cfg["spawn_rect"] = [xmin, xmax, ymin, ymax, margin]
+
+    # 4) 雷达距离
+    radar = config.setdefault("radar", {})
+    radar["base_distance_min"] = 0.15 * r_small
+    radar["base_distance_max"] = 0.45 * r_small
+
+    # 5) 出生高度
+    try:
+        max_h = float(grid.obstacle_height.max()) if grid is not None else 0.0
+    except Exception:
+        max_h = 0.0
+    if bool(scene.get("auto_alt", True)):
+        alt = [max(10.0, 0.08 * max_h), max(30.0, 0.30 * max_h)]
+        sim_cfg["spawn_altitude"] = alt
+    else:
+        alt = list(sim_cfg.get("spawn_altitude", [100.0, 250.0]))
+
+    LOGGER.info("[SceneScale] bbox=[%.0f, %.0f, %.0f, %.0f] base=[%.0f, %.0f] "
+                "spawn_rect=[%.0f, %.0f, %.0f, %.0f, %.0f] radar=[%.1f, %.1f] alt=[%.0f, %.0f]",
+                xmin, xmax, ymin, ymax, bx, by,
+                xmin, xmax, ymin, ymax, margin,
+                radar["base_distance_min"], radar["base_distance_max"], alt[0], alt[1])
 
 
 def _is_offensive(drone):
@@ -149,171 +393,42 @@ _OFFENSIVE_AVOID_SETTINGS = {
     "sample_count": 8,
 }
 
-# ---------------------------------------------------------------------------
-# 电子战 (EW) 干扰相关工具
-# ---------------------------------------------------------------------------
-
-def _get_ew_drones(drones: list):
-    """返回所有存活且干扰激活的电子战无人机。"""
-    return [
-        d for d in drones
-        if isinstance(d, EWDrone) and d.jamming_active and d.is_alive()
-    ]
+# ====== S6a：雷达 / 侦察机探测（不再有"全可见"兜底）======
+_SCOUT_DETECT_RADIUS = 500.0
+_DEFENSE_PATROL_RADIUS = 120.0      # S9b：无目标防守方巡逻半径
+_DEFENSE_INTERCEPT_RADIUS = 250.0   # S9b：无目标防守方近距拦截半径
+_SCOUT_RATIO_WHEN_ALL_DOWN = 0.20
 
 
-def _apply_ew_jamming(drones: list, ew_drones: list) -> None:
-    """每帧根据 EW 无人机的位置标记防守方是否被干扰。
-
-    被干扰的防守方：_ew_jammed = True，不参与任务分配且路径规划慢速。
-    AntiEWDrone 不受 EW 干扰影响。
-    """
-    for d in drones:
-        # 只标记防守方（非进攻方），且 AntiEWDrone 免疫
-        if is_offensive_type(d.drone_type) or isinstance(d, AntiEWDrone):
-            d._ew_jammed = False
-            continue
-        if not d.is_alive():
-            d._ew_jammed = False
-            continue
-        jammed = False
-        for ew in ew_drones:
-            if ew.is_in_jamming_range(d.position):
-                jammed = True
-                break
-        d._ew_jammed = jammed
+def _radar_visible(attackers: list) -> list:
+    """被任一存活雷达覆盖的进攻方；雷达全毁返回空表。"""
+    radars = _alive_radar_list()
+    if not radars:
+        return []
+    return [a for a in attackers if any(r.covers(a.position) for r in radars)]
 
 
-# 在文件顶部（例如 _ASSIGNMENT_CONFIG 后面）添加全局变量
-_LAST_ANTI_EW_SPAWN_TIME = 0.0
-_ANTI_EW_SPAWN_COOLDOWN = 0.5   # 冷却时间（秒）
-_MAX_ANTI_EW_RATIO = 1.5        # AntiEW 数量 / EW 数量 的上限
-
-def _spawn_anti_ew_if_needed(config: dict, drones: list, base_position: list,
-                             map_grid=None):
-    global _LAST_ANTI_EW_SPAWN_TIME
-    import time
-    now = time.time()
-    if now - _LAST_ANTI_EW_SPAWN_TIME < _ANTI_EW_SPAWN_COOLDOWN:
-        return
-
-    ew_drones = _get_ew_drones(drones)
-    if not ew_drones:
-        return
-
-    existing_anti_ew = [d for d in drones if isinstance(d, AntiEWDrone) and d.is_alive()]
-    # 比例限制：AntiEW 数量不应超过 EW 数量的 _MAX_ANTI_EW_RATIO 倍
-    if len(existing_anti_ew) >= len(ew_drones) * _MAX_ANTI_EW_RATIO:
-        return
-
-    needed = len(ew_drones) - len(existing_anti_ew)
-    if needed <= 0:
-        return
-    # 每次最多生成 2 架，加快响应 EW 威胁
-    needed = min(needed, 2)
-
-    def _anti_ew_position():
-        if map_grid is not None:
-            for _ in range(24):
-                angle = random.uniform(0.0, 2.0 * math.pi)
-                radius = random.uniform(15.0, 60.0)
-                x = float(base_position[0]) + radius * math.cos(angle)
-                y = float(base_position[1]) + radius * math.sin(angle)
-                if not map_grid.is_occupied(x, y):
-                    return [x, y, 50.0]
-            for _ in range(160):
-                gx = random.randrange(map_grid.width)
-                gy = random.randrange(map_grid.height)
-                if not map_grid.is_grid_occupied(gx, gy):
-                    x, y = map_grid.grid_to_world(gx, gy)
-                    return [float(x), float(y), 50.0]
-        return [float(base_position[0]), float(base_position[1]), 50.0]
-
-    for _ in range(needed):
-        name = _make_drone_name("AntiEW")
-        create_anti_ew_drone(name, _anti_ew_position(), config, drones)
-        LOGGER.info("Spawned AntiEW drone: %s near base", name)
-    _LAST_ANTI_EW_SPAWN_TIME = now
-
-def _check_anti_ew_disruption(ew_drones: list, anti_ew_drones: list) -> None:
-    """检查反电子战无人机是否靠近 EW 无人机，靠近则永久关闭其干扰。"""
-    for aew in anti_ew_drones:
-        if not aew.is_alive():
-            continue
-        for ew in ew_drones:
-            if not ew.jamming_active:
-                continue
-            dist = sum((p - q) ** 2 for p, q in zip(aew.position, ew.position)) ** 0.5
-            if dist <= aew.disruption_radius:
-                ew.disable_jamming()
-                LOGGER.info(
-                    "AntiEW %s disabled EW %s jamming (dist=%.1f)",
-                    aew.name, ew.name, dist,
-                )
+def _scout_visible(attackers: list, defensive: list) -> list:
+    """被任一存活侦察机探测半径覆盖的进攻方。"""
+    scouts = [d for d in defensive if d.drone_type == "ScoutDrone" and d.is_alive()]
+    if not scouts:
+        return []
+    r2 = _SCOUT_DETECT_RADIUS ** 2
+    out = []
+    for a in attackers:
+        if any((a.position[0] - s.position[0]) ** 2 +
+               (a.position[1] - s.position[1]) ** 2 <= r2 for s in scouts):
+            out.append(a)
+    return out
 
 
-# ====== 以下为原有 ARD 感知屏蔽工具 ======
-
-def _get_jammers(drones: list):
-    """返回所有存活且屏蔽已初始化的反辐射无人机。"""
-    return [
-        d for d in drones
-        if isinstance(d, AntiRadiationDrone) and d.jamming_active
-    ]
-
-
-def _is_visible_to_defense(drone, base_position: list, jammers: list) -> bool:
-    """进攻方无人机是否对防守方可见（不在屏蔽扇区内）。"""
-    if not jammers:
-        return True
-    for jammer in jammers:
-        if jammer.is_in_jammed_sector(drone.position, base_position):
-            return False
-    return True
-
-
-def _get_jammed_directions(jammers: list) -> list:
-    """返回所有活跃屏蔽方向（弧度），去重。"""
-    directions = []
-    for j in jammers:
-        if j.jamming_direction is not None:
-            rounded = round(j.jamming_direction, 2)
-            if rounded not in directions:
-                directions.append(rounded)
-    return directions
-
-
-def _dispatch_defenders_to_jammed_directions(
-    defensive: list,
-    jammers: list,
-    base_position: list,
-    map_grid=None,
-) -> None:
-    """向每个活跃屏蔽方向派遣 1 侦察 + 1 拦截（从无分配目标的防守方中选取）。"""
-    if not jammers:
-        return
-    directions = _get_jammed_directions(jammers)
-    if not directions:
-        return
-    unassigned = [
-        d for d in defensive
-        if d.is_alive() and getattr(d, "_assigned_target", None) is None
-    ]
-    if not unassigned:
-        return
-    scouts = [d for d in unassigned if isinstance(d, ScoutDrone)]
-    interceptors = [d for d in unassigned if isinstance(d, InterceptorDrone)]
-    for direction in directions:
-        target_x = base_position[0] + 300.0 * math.cos(direction)
-        target_y = base_position[1] + 300.0 * math.sin(direction)
-        target_point = [target_x, target_y, 30.0]
-        if scouts:
-            scout = scouts.pop(0)
-            scout._assigned_target = None
-            chase_point(scout, target_point, map_grid=map_grid)
-        if interceptors:
-            interceptor = interceptors.pop(0)
-            interceptor._assigned_target = None
-            chase_point(interceptor, target_point, map_grid=map_grid)
+def _scout_probability() -> float:
+    """侦察机生成比例：随雷达损毁率线性爬升（全活 0，全毁 _SCOUT_RATIO_WHEN_ALL_DOWN）。"""
+    total = len(get_radars())
+    if total <= 0:
+        return 1.0
+    destroyed = total - len(_alive_radar_list())
+    return _SCOUT_RATIO_WHEN_ALL_DOWN * destroyed / total
 
 
 # ---------------------------------------------------------------------------
@@ -336,6 +451,11 @@ _CBS_FAILURE_BACKOFF_SECONDS = 3.0
 # cbs_plan_paths 在 agents 数 > max_agents 时直接返回空列表；pairs 实测均值 9.9、
 # 最大 19，全量传入会导致 55% 的调用被直接丢弃。必须先截断到该规模。
 _CBS_MAX_AGENTS = 6
+
+# S6.9b：进攻方 A* 重规划冷却（仿真时间）
+_LIGHT_PLAN_COOLDOWN = 0.5    # 秒
+_LIGHT_PLAN_GOAL_EPS = 10.0   # 米
+_LIGHT_PLAN_STATS = {"hit": 0, "g1": 0, "g2": 0}
 _cbs_last_plan_time = 0.0
 _cbs_failure_count = 0
 _cbs_backoff_until = 0.0
@@ -468,6 +588,19 @@ def _assignment_needs_refresh(
     return False
 
 
+def _refresh_radar_targets(offensive: list) -> None:
+    """S5b：每帧为雷达攻击机锁定最近存活雷达；没有雷达则退回打基地。"""
+    alive = _alive_radar_list()
+    for d in offensive:
+        if not isinstance(d, AntiRadiationDrone) or not d.is_alive():
+            continue
+        current = getattr(d, "radar_target", None)
+        if alive and (current is None or not current.is_alive()):
+            d.assign_radar(pick_radar_target(alive, d.position))
+        elif not alive:
+            d.assign_radar(None)
+
+
 def update_chase_strategy(drones, offensive_target_point, assignment_cfg=None, map_grid=None,
                           base_position=None, sim_time=None, plan_speed=30.0):
     """输入一个无人机实例列表, 让防守方追击根据任务分配得到的目标进攻方, 进攻方追击传入的offensive_target_point
@@ -498,16 +631,6 @@ def update_chase_strategy(drones, offensive_target_point, assignment_cfg=None, m
     offensive = [d for d in drones if _is_offensive(d) and d.is_alive()]
     defensive = [d for d in drones if not _is_offensive(d) and d.is_alive()]
 
-    # 收集活跃反辐射无人机
-    jammers = _get_jammers(drones)
-    # 收集活跃电子战干扰无人机
-    ew_drones = _get_ew_drones(drones)
-
-    # 应用 EW 干扰（标记防守方 _ew_jammed）
-    _apply_ew_jamming(drones, ew_drones)
-    # 检查 AntiEW 是否靠近 EW无人机并关闭干扰
-    anti_ew_drones_list = [d for d in drones if isinstance(d, AntiEWDrone) and d.is_alive()]
-    _check_anti_ew_disruption(ew_drones, anti_ew_drones_list)
 
     # 清理之前的分配标记
     for dd in defensive:
@@ -544,29 +667,22 @@ def update_chase_strategy(drones, offensive_target_point, assignment_cfg=None, m
                             return True
         return False
 
-    # ---------- TankDrone 护卫 EW 无人机 ----------
-    escorted_tanks = []
-    if ew_drones:
-        # 尚未被护卫的 EW 列表
-        ew_needing_escort = list(ew_drones)
-        tank_drones_list = [d for d in offensive if isinstance(d, TankDrone)]
-        for tank in tank_drones_list:
-            if not ew_needing_escort:
-                break
-            nearest_ew = min(ew_needing_escort,
-                             key=lambda ew: sum((p - q) ** 2 for p, q in zip(tank.position, ew.position)))
-            dist_to_ew = sum((p - q) ** 2 for p, q in zip(tank.position, nearest_ew.position)) ** 0.5
-            if dist_to_ew <= nearest_ew.jamming_radius * 1.5:
-                # Tank 跟随 EW 而非冲基地
-                chase_target(tank, nearest_ew, map_grid=map_grid)
-                tank._escorting_ew = nearest_ew
-                escorted_tanks.append(tank)
-                ew_needing_escort.remove(nearest_ew)
-
+    _refresh_radar_targets(offensive)
     for drone in offensive:
-        # 已在护卫 EW 的 Tank 跳过常规逻辑
-        if drone in escorted_tanks:
-            continue
+        # S5b：雷达攻击机贴近目标雷达即撞击，随后本帧不再行动
+        if isinstance(drone, AntiRadiationDrone):
+            radar = getattr(drone, "radar_target", None)
+            if drone.try_hit_radar():
+                if radar is not None and not radar.is_alive():
+                    LOGGER.info("Radar %s destroyed by %s", radar.name, drone.name)
+                elif radar is not None:
+                    LOGGER.info("Radar %s hit by %s (hp=%.0f)", radar.name, drone.name, radar.health)
+                continue
+        drone_target = offensive_target_point
+        if isinstance(drone, AntiRadiationDrone):
+            tp = drone.target_position
+            if tp is not None:
+                drone_target = tp
         used_light_plan = False
         if map_grid is not None:
             try:
@@ -577,63 +693,66 @@ def update_chase_strategy(drones, offensive_target_point, assignment_cfg=None, m
 
             try:
                 pos = tuple(drone.position[:3])
-                needs_plan = False
-                if line_of_sight_world is not None and not line_of_sight_world(pos, offensive_target_point, map_grid):
-                    needs_plan = True
-                if not needs_plan and _needs_obstacle_aware_path(pos, offensive_target_point, map_grid):
-                    needs_plan = True
-                if needs_plan:
-                    if a_star_plan_world is not None:
-                        path = a_star_plan_world(pos, offensive_target_point, map_grid, max_time_ms=50)
-                        if path:
-                            try:
-                                drone._avoid_path = path
-                                drone._avoid_idx = 1 if len(path) > 1 else 0
-                                next_wp = path[drone._avoid_idx]
-                                chase_point(drone, next_wp, map_grid=None)
-                                used_light_plan = True
-                            except Exception:
-                                used_light_plan = False
+                cache = getattr(drone, "_light_plan_cache", None)
+                hit = False
+                if cache is not None:
+                    c_t, c_goal, c_wp, c_pos = cache
+                    if (current_time - c_t) < _LIGHT_PLAN_COOLDOWN and \
+                       ((c_goal[0] - drone_target[0]) ** 2 +
+                        (c_goal[1] - drone_target[1]) ** 2) < _LIGHT_PLAN_GOAL_EPS ** 2:
+                        hit = True
+                        # G1：被挤进建筑内部（低于 roof+5）→ 作废缓存
+                        if map_grid.is_occupied(pos[0], pos[1]):
+                            roof = float(map_grid.get_max_height_at_world(pos[0], pos[1]))
+                            if pos[2] < roof + 5.0:
+                                hit = False
+                                _LIGHT_PLAN_STATS["g1"] += 1
+                        # G2：超过 0.25 s 且几乎没动 → 判定卡住，作废缓存
+                        if hit and (current_time - c_t) >= 0.25:
+                            if ((pos[0] - c_pos[0]) ** 2 + (pos[1] - c_pos[1]) ** 2) < 1.0:
+                                hit = False
+                                _LIGHT_PLAN_STATS["g2"] += 1
+                if hit:
+                    chase_point(drone, cache[2], map_grid=None)
+                    used_light_plan = True
+                    _LIGHT_PLAN_STATS["hit"] += 1
+                else:
+                    needs_plan = False
+                    if line_of_sight_world is not None and not line_of_sight_world(pos, drone_target, map_grid):
+                        needs_plan = True
+                    if not needs_plan and _needs_obstacle_aware_path(pos, drone_target, map_grid):
+                        needs_plan = True
+                    if needs_plan:
+                        if a_star_plan_world is not None:
+                            path = a_star_plan_world(pos, drone_target, map_grid, max_time_ms=50)
+                            if path:
+                                try:
+                                    drone._avoid_path = path
+                                    drone._avoid_idx = 1 if len(path) > 1 else 0
+                                    next_wp = path[drone._avoid_idx]
+                                    drone._light_plan_cache = (current_time, tuple(drone_target[:3]),
+                                                               tuple(next_wp[:3]), pos)
+                                    chase_point(drone, next_wp, map_grid=None)
+                                    used_light_plan = True
+                                except Exception:
+                                    used_light_plan = False
             except Exception:
                 used_light_plan = False
 
         if not used_light_plan:
-            chase_point(drone, offensive_target_point, map_grid=map_grid)
+            chase_point(drone, drone_target, map_grid=map_grid)
 
     # -------- 防守方行为 --------
     if not defensive:
         return
 
-    # EW 干扰：分离未受干扰和受干扰的防守方
-    jammed_defenders = [d for d in defensive if getattr(d, '_ew_jammed', False)]
-    free_defenders = [d for d in defensive if not getattr(d, '_ew_jammed', False)]
-    # AntiEW 无人机不参与常规任务分配（它们已经指定追击 EW）
-    free_defenders = [d for d in free_defenders if not isinstance(d, AntiEWDrone)]
+    # S4：所有防守方都参与常规分配
+    free_defenders = list(defensive)
 
-    # 被 EW 干扰的拦截机：强迫追击最近 EW 无人机（重点摧毁）
-    for jd in list(jammed_defenders):
-        if isinstance(jd, InterceptorDrone) and ew_drones:
-            nearest_ew = min(ew_drones,
-                             key=lambda ew: sum((p - q) ** 2 for p, q in zip(jd.position, ew.position)))
-            jd._assigned_target = nearest_ew
-            chase_target(jd, nearest_ew, map_grid=map_grid)
-            jammed_defenders.remove(jd)
-        else:
-            # 其他被干扰防守方暂时减速（停在原地）
-            jd.set_velocity([0.0, 0.0, 0.0])
-
-    # AntiEW 无人机：追击最近的 EW 无人机（免疫干扰）
-    for aew in anti_ew_drones_list:
-        if aew.is_alive() and ew_drones:
-            nearest_ew = min(ew_drones,
-                             key=lambda ew: sum((p - q) ** 2 for p, q in zip(aew.position, ew.position)))
-            chase_target(aew, nearest_ew, map_grid=map_grid)
-
-    # 筛选防守方"可见"的进攻方（屏蔽扇区内不可见，反辐射自身不参与分配）
-    visible_offensive = [
-        d for d in offensive
-        if not isinstance(d, AntiRadiationDrone) and _is_visible_to_defense(d, base_position, jammers)
-    ]
+    # S6a：可见 = 雷达覆盖 ∪ 侦察机探测（按 id 去重；两者都无则失明）
+    _seen = set(id(a) for a in _radar_visible(offensive)) | set(
+        id(a) for a in _scout_visible(offensive, defensive))
+    visible_offensive = [d for d in offensive if id(d) in _seen]
 
     # 拦截机优先分配 EW 无人机（干扰加权）
     if visible_offensive and free_defenders:
@@ -641,22 +760,15 @@ def update_chase_strategy(drones, offensive_target_point, assignment_cfg=None, m
 
         if assignment_cfg is None:
             assignment_cfg = ImprovedAuctionConfig()
-        if _assignment_needs_refresh(free_defenders, visible_offensive):
-            # 构建 jammed_mask 传入拍卖（双重保险：即使 jammed defender 误入 free_defenders）
-            import numpy as np
-            _jammed = np.zeros(len(free_defenders), dtype=bool)
-            for _i, _d in enumerate(free_defenders):
-                if getattr(_d, '_ew_jammed', False):
-                    _jammed[_i] = True
+        if _assignment_needs_refresh(free_defenders, visible_offensive, now=current_time):
             _assignment_cache["assignment"] = greedy_assignment(
                 free_defenders,
                 visible_offensive,
                 config=assignment_cfg,
                 map_grid=map_grid,
-                jammed_mask=_jammed if _jammed.any() else None,
             )
             # 记录的是「完成时刻」，分配本身的耗时不会导致下一轮提前触发。
-            _assignment_cache["time"] = time.perf_counter()
+            _assignment_cache["time"] = current_time
             _assignment_cache["defender_names"] = frozenset(d.name for d in free_defenders)
             _assignment_cache["attacker_names"] = frozenset(a.name for a in visible_offensive)
         assignment = _assignment_cache["assignment"]
@@ -697,7 +809,7 @@ def update_chase_strategy(drones, offensive_target_point, assignment_cfg=None, m
                 or signature != update_chase_strategy._last_cbs_signature
             )
             paths_updated = False
-            if need_replan and _cbs_plan_allowed():
+            if need_replan and _cbs_plan_allowed(now=current_time):
                 try:
                     from algorithms.cbs_pathplan import cbs_plan_schedules
                     plan_pairs = pairs[:_CBS_MAX_AGENTS]
@@ -713,7 +825,7 @@ def update_chase_strategy(drones, offensive_target_point, assignment_cfg=None, m
                     )
                 except Exception:
                     plans = []
-                _note_cbs_result(bool(plans))
+                _note_cbs_result(bool(plans), now=current_time)
                 update_chase_strategy._last_cbs_time = current_time
                 update_chase_strategy._last_cbs_paths = plans
                 update_chase_strategy._last_cbs_signature = signature
@@ -724,6 +836,8 @@ def update_chase_strategy(drones, offensive_target_point, assignment_cfg=None, m
                     target_obj = assignment.get(defender.name)
                     if not plan:
                         defender._path_follower = None
+                        defender._cbs_path = None
+                        defender._cbs_goal = None
                         if target_obj is not None:
                             chase_target(defender, target_obj)
                         continue
@@ -743,6 +857,9 @@ def update_chase_strategy(drones, offensive_target_point, assignment_cfg=None, m
                         chase_target(defender, target_obj)
                 # 超出 CBS 覆盖范围的防守方走直接追逐
                 for defender in defenders_order[len(plans):]:
+                    defender._path_follower = None   # 掉出本轮计划即清，避免沿旧路径飞
+                    defender._cbs_path = None
+                    defender._cbs_goal = None
                     target_obj = assignment.get(defender.name)
                     if target_obj is not None:
                         chase_target(defender, target_obj)
@@ -754,6 +871,8 @@ def update_chase_strategy(drones, offensive_target_point, assignment_cfg=None, m
                     if defender is None:
                         continue
                     defender._path_follower = None
+                    defender._cbs_path = None
+                    defender._cbs_goal = None
                     if target is not None:
                         chase_target(defender, target)
                     else:
@@ -764,6 +883,8 @@ def update_chase_strategy(drones, offensive_target_point, assignment_cfg=None, m
                 if defender is None:
                     continue
                 defender._path_follower = None
+                defender._cbs_path = None
+                defender._cbs_goal = None
                 if target is not None:
                     chase_target(defender, target)
                 else:
@@ -772,13 +893,30 @@ def update_chase_strategy(drones, offensive_target_point, assignment_cfg=None, m
         for defender in free_defenders:
             defender.set_velocity([0.0, 0.0, 0.0])
 
-    # 向屏蔽方向派遣未分配的防守方
-    _dispatch_defenders_to_jammed_directions(
-        defensive=defensive,
-        jammers=jammers,
-        base_position=base_position,
-        map_grid=map_grid,
-    )
+    # S9a：未分配目标的防守方——250 m 内追最近可见进攻方，否则绕基地巡逻
+    _unassigned = [d for d in defensive
+                   if d.is_alive()
+                   and getattr(d, "_assigned_target", None) is None
+                   and getattr(d, "_path_follower", None) is None]
+    if _unassigned and base_position is not None:
+        _patrol_r = _DEFENSE_PATROL_RADIUS
+        _intercept_r = _DEFENSE_INTERCEPT_RADIUS
+        _visible = [a for a in offensive if a.is_alive()]
+        for _idx, _d in enumerate(_unassigned):
+            _nearest, _best = None, _intercept_r ** 2
+            for _a in _visible:
+                _d2 = ((_a.position[0] - _d.position[0]) ** 2 +
+                       (_a.position[1] - _d.position[1]) ** 2)
+                if _d2 < _best:
+                    _best, _nearest = _d2, _a
+            if _nearest is not None:
+                chase_target(_d, _nearest, map_grid=map_grid)
+            else:
+                _ang = _idx * 2.399963
+                _px = float(base_position[0]) + _patrol_r * math.cos(_ang)
+                _py = float(base_position[1]) + _patrol_r * math.sin(_ang)
+                chase_point(_d, [_px, _py, float(base_position[2]) + 30.0],
+                            map_grid=map_grid)
 
 
 def update_path_followers(drones, sim_time):
@@ -789,9 +927,14 @@ def update_path_followers(drones, sim_time):
             continue
         if getattr(drone, "_assigned_target", None) is None:
             drone._path_follower = None
+            drone._cbs_path = None
+            drone._cbs_goal = None
             continue
         if follower.update(sim_time):
             continue
+        drone._path_follower = None   # 路径走完/失效即清，回退追逐
+        drone._cbs_path = None
+        drone._cbs_goal = None
         target = getattr(drone, "_assigned_target", None)
         if target is not None and target.is_alive():
             chase_target(drone, target)
@@ -821,23 +964,37 @@ def spawn_random_drone(config: dict, drones: list, base_position: list = None,
 
     # 批量生成：每次 2~4 架，但不超过剩余名额
     burst_count = min(random.randint(2, 4), remaining_slots)
-    jammers = _get_jammers(drones)
     ard_prob = float(config.get("simulation", {}).get("anti_radiation_spawn_prob", 0.15))
-    ew_prob = float(config.get("simulation", {}).get("ew_spawn_prob", 0.10))
 
     def _random_border_position():
-        """在地图边界内部随机生成一个位置（±460~490，避免出生在地图外）。"""
-        z = random.uniform(100.0, 250.0)
-        low, high, side = 460.0, 490.0, 480.0
-        direction = random.choice(['top', 'bottom', 'left', 'right'])
-        if direction == 'top':
-            x, y = random.uniform(-side, side), random.uniform(low, high)
-        elif direction == 'bottom':
-            x, y = random.uniform(-side, side), random.uniform(-high, -low)
-        elif direction == 'left':
-            x, y = random.uniform(-high, -low), random.uniform(-side, side)
+        """在地图边界内部随机生成一个位置（默认 ±460~490，可由 simulation.spawn_band 覆盖）。"""
+        _alt = config.get("simulation", {}).get("spawn_altitude", [100.0, 250.0])
+        z = random.uniform(float(_alt[0]), float(_alt[1]))
+        _rect = config.get("simulation", {}).get("spawn_rect")
+        if _rect:
+            # S8b-4g：沿障碍 bbox 外 margin~2*margin 的带内出生
+            xmin, xmax, ymin, ymax, margin = (float(v) for v in _rect)
+            direction = random.choice(['top', 'bottom', 'left', 'right'])
+            if direction == 'top':
+                x, y = random.uniform(xmin, xmax), random.uniform(ymax + margin, ymax + 2 * margin)
+            elif direction == 'bottom':
+                x, y = random.uniform(xmin, xmax), random.uniform(ymin - 2 * margin, ymin - margin)
+            elif direction == 'left':
+                x, y = random.uniform(xmin - 2 * margin, xmin - margin), random.uniform(ymin, ymax)
+            else:
+                x, y = random.uniform(xmax + margin, xmax + 2 * margin), random.uniform(ymin, ymax)
         else:
-            x, y = random.uniform(low, high), random.uniform(-side, side)
+            band = config.get("simulation", {}).get("spawn_band", [460.0, 490.0, 480.0])
+            low, high, side = float(band[0]), float(band[1]), float(band[2])
+            direction = random.choice(['top', 'bottom', 'left', 'right'])
+            if direction == 'top':
+                x, y = random.uniform(-side, side), random.uniform(low, high)
+            elif direction == 'bottom':
+                x, y = random.uniform(-side, side), random.uniform(-high, -low)
+            elif direction == 'left':
+                x, y = random.uniform(-high, -low), random.uniform(-side, side)
+            else:
+                x, y = random.uniform(low, high), random.uniform(-side, side)
         if map_grid is not None:
             try:
                 roof = float(map_grid.get_max_height_at_world(x, y))
@@ -853,37 +1010,8 @@ def spawn_random_drone(config: dict, drones: list, base_position: list = None,
             position = _random_border_position()
             name = _make_drone_name("AntiRad")
             create_anti_radiation_drone(name, position, config, drones)
-        elif roll < ard_prob + ew_prob:
-            position = _random_border_position()
-            name = _make_drone_name("EW")
-            create_ew_drone(name, position, config, drones)
         else:
             drone_type = random.choice(["attack", "tank"])
-            if jammers and random.random() < 0.65:
-                jammer = random.choice(jammers)
-                if jammer.jamming_direction is not None:
-                    direction_angle = jammer.jamming_direction
-                    half = jammer.jamming_sector_half_angle
-                    angle = direction_angle + random.uniform(-half, half)
-                    dist = random.uniform(250.0, 450.0)
-                    z = random.uniform(100.0, 250.0)
-                    x = base_position[0] + dist * math.cos(angle)
-                    y = base_position[1] + dist * math.sin(angle)
-                    x = max(-480.0, min(480.0, x))
-                    y = max(-480.0, min(480.0, y))
-                    if map_grid is not None:
-                        try:
-                            roof = float(map_grid.get_max_height_at_world(x, y))
-                            z = max(z, roof + 10.0)
-                        except Exception:
-                            pass
-                    position = [x, y, min(350.0, z)]
-                    name = _make_drone_name(drone_type.capitalize())
-                    if drone_type == "attack":
-                        create_attack_drone(name, position, config, drones)
-                    elif drone_type == "tank":
-                        create_tank_drone(name, position, config, drones)
-                    return
             position = _random_border_position()
             name = _make_drone_name(drone_type.capitalize())
             if drone_type == "attack":
@@ -894,37 +1022,80 @@ def spawn_random_drone(config: dict, drones: list, base_position: list = None,
     for _ in range(burst_count):
         _spawn_single()
 
+# ── S3：补员节流与比例采样（C1 + C3）──
+_DEFENSE_TICK = 0
+_DEFENSE_LAST_CHECK_FRAME = -10 ** 9
+_DEFENSE_RATIO = 1.0
+
+
+def _reset_defense_throttle() -> None:
+    """重置补员节流状态（每局开始时调用）。"""
+    global _DEFENSE_TICK, _DEFENSE_LAST_CHECK_FRAME, _DEFENSE_RATIO
+    _DEFENSE_TICK = 0
+    _DEFENSE_LAST_CHECK_FRAME = -10 ** 9
+    _DEFENSE_RATIO = 1.0
+
+
+def _sample_defender_ratio(config: dict) -> float:
+    """C3：按 defense 段采样防守方/进攻方比例。
+
+    70% 概率落在 [ratio_below_min, ratio_below_max]，否则落在
+    [ratio_above_min, ratio_above_max]；无 defense 段时回退到
+    simulation.defender_ratio（保持旧行为）。
+    """
+    cfg = config.get("defense", {}) or {}
+    if not isinstance(cfg, dict) or not cfg:
+        return float(config.get("simulation", {}).get("defender_ratio", 1.0))
+    if random.random() < float(cfg.get("ratio_below_probability", 0.70)):
+        lo, hi = (float(cfg.get("ratio_below_min", 0.45)),
+                  float(cfg.get("ratio_below_max", 0.60)))
+    else:
+        lo, hi = (float(cfg.get("ratio_above_min", 0.60)),
+                  float(cfg.get("ratio_above_max", 0.80)))
+    if lo > hi:
+        lo, hi = hi, lo
+    return random.uniform(lo, hi)
+
+
 def balance_defenders(config: dict, drones: list, base_positions: list | None = None,
                       map_grid=None) -> None:
-    """基于进攻方数量补充防守方；新防守方从基地附近空地起飞，不再堆在原点。"""
-    offensive = [d for d in drones if _is_offensive(d) and d.is_alive()]
-    from drones.defensive.anti_ew_drone import AntiEWDrone
+    """基于进攻方数量补充防守方；新防守方从基地附近空地起飞，不再堆在原点。
 
-    defenders_alive = [
-        d for d in drones
-        if not _is_offensive(d)
-        and d.is_alive()
-        and not isinstance(d, AntiEWDrone)
-    ]
-    ratio = float(config.get("simulation", {}).get("defender_ratio", 1.0))
-    target_count = int(
-        len([a for a in offensive if not isinstance(a, AntiRadiationDrone)]) * ratio
-    )
+    S3：每 `defense.replenish_interval` 秒才检查一次；每个检查点采样一次比例并缓存，
+    单次补充不超过 `defense.max_spawn_per_tick`。
+    """
+    global _DEFENSE_TICK, _DEFENSE_LAST_CHECK_FRAME, _DEFENSE_RATIO
+    _DEFENSE_TICK += 1
+    def_cfg = config.get("defense", {}) or {}
+    fps = float(config.get("simulation", {}).get("fps", 30) or 30) or 30.0
+    gap = max(1, int(round(float(def_cfg.get("replenish_interval", 2.0)) * fps)))
+    if _DEFENSE_TICK - _DEFENSE_LAST_CHECK_FRAME < gap:
+        return
+    _DEFENSE_LAST_CHECK_FRAME = _DEFENSE_TICK
+    _DEFENSE_RATIO = _sample_defender_ratio(config)      # 每个 tick 只采样一次
+
+    offensive = [d for d in drones if _is_offensive(d) and d.is_alive()]
+
+    defenders_alive = [d for d in drones if not _is_offensive(d) and d.is_alive()]
+    ratio = _DEFENSE_RATIO
+    # S9b-3 修复：ARD 也是威胁，必须计入防守方编制（此前只按非 ARD 数量算）
+    target_count = int(len(offensive) * ratio)
     need = max(0, target_count - len(defenders_alive))
+    need = min(need, max(0, int(def_cfg.get("max_spawn_per_tick", 8))))
     if need <= 0:
         return
 
     fallback_base = config.get("base", {}).get("position", [0.0, 0.0, 0.0])
     bases = base_positions or [fallback_base]
-    interceptor_ratio = float(
-        config.get("simulation", {}).get("defender_interceptor_ratio", 0.5)
-    )
+    scout_p = _scout_probability()   # S6a：随雷达损毁率爬升
 
-    def _free_spawn(base) -> list:
+    def _free_spawn(base, slot: int = 0) -> list:
+        # S9a：按黄金角铺开 + 40–60 m 环带，避免同批补员挤在一侧
+        _base_angle = (len(defenders_alive) + slot) * 2.399963
         if map_grid is not None:
             for _ in range(24):
-                angle = random.uniform(0.0, 2.0 * math.pi)
-                radius = random.uniform(15.0, 45.0)
+                angle = _base_angle + random.uniform(-0.35, 0.35)
+                radius = random.uniform(40.0, 60.0)
                 x = float(base[0]) + radius * math.cos(angle)
                 y = float(base[1]) + radius * math.sin(angle)
                 if not map_grid.is_occupied(x, y):
@@ -944,15 +1115,17 @@ def balance_defenders(config: dict, drones: list, base_positions: list | None = 
                     return [float(x), float(y), random.uniform(30.0, 80.0)]
         return [float(base[0]), float(base[1]), random.uniform(30.0, 80.0)]
 
-    for _ in range(need):
+    for _slot in range(need):
         base = random.choice(bases)
-        drone_type = "interceptor" if random.random() < interceptor_ratio else "scout"
-        position = _free_spawn(base)
+        drone_type = "scout" if random.random() < scout_p else "interceptor"
+        position = _free_spawn(base, slot=_slot)
         name = _make_drone_name(drone_type.capitalize())
         if drone_type == "scout":
             create_scout_drone(name, position, config, drones)
         else:
             create_interceptor_drone(name, position, config, drones)
+    LOGGER.info("Replenish t=%.1f ratio=%.2f need=%d",
+                _DEFENSE_TICK / fps, ratio, need)
 
 
 def _build_assignment_config(config: dict):
@@ -1073,8 +1246,8 @@ def _format_breakdown(breakdown: dict) -> str:
     Returns:
         形如 "AttackDrone=26, TankDrone=37" 的字符串。
     """
-    known = ["AttackDrone", "TankDrone", "AntiRadiationDrone", "EWDrone",
-             "ScoutDrone", "InterceptorDrone", "AntiEWDrone"]
+    known = ["AttackDrone", "TankDrone", "AntiRadiationDrone",
+             "ScoutDrone", "InterceptorDrone"]
     parts = [f"{t}={breakdown[t]}" for t in known if t in breakdown]
     # 兜底：未知类型
     parts.extend(f"{t}={c}" for t, c in breakdown.items() if t not in known)
@@ -1086,6 +1259,7 @@ def run_simulation(config: dict):
     _reset_drone_name_seq()
     _reset_assignment_throttle()
     _reset_cbs_throttle()
+    _reset_defense_throttle()
     update_chase_strategy._last_cbs_time = -1e9
     update_chase_strategy._last_cbs_paths = None
     update_chase_strategy._last_cbs_signature = None
@@ -1100,33 +1274,82 @@ def run_simulation(config: dict):
         "sample_count": int(sim_cfg.get("offensive_avoid_sample_count", 8)),
     }
 
+    _KILL_STATS["attacker"] = 0
+    _KILL_STATS["defender"] = 0
+    _AVOID_STATS["blocked"] = 0
+    _AVOID_STATS["detour"] = 0
+    _AVOID_STATS["climb"] = 0
     drones = []
     #创建无人机初始团队
     base_manager = BaseManager(config)
     #创建基地管理器实例, 从配置中读取基地的相关参数
     # 雷达传感器已移除，仿真不再执行探测扫描
     display = None
-    enable_trails = bool(sim_cfg.get("enable_trails", False))
+    _vis_cfg = config.get("visual", {}) or {}
+    enable_trails = bool(_vis_cfg.get("enable_trails", sim_cfg.get("enable_trails", False)))
     if Open3DDisplay is not None:
         try:
-            obj_model_path = str(Path(__file__).resolve().parent / "Data" / "maps" / "3d66.com_JJI54558918189.obj")
-            if os.path.exists(obj_model_path):
-                display = Open3DDisplay(map_size=(config["map"]["width"], config["map"]["height"]),
-                                        obj_model_path=obj_model_path, enable_trails=enable_trails, enable_dashed_lines=True)
-            else:
-                display = Open3DDisplay(map_size=(config["map"]["width"], config["map"]["height"]), enable_trails=enable_trails, enable_dashed_lines=True)
+            _dashed = bool((config.get("visual", {}) or {}).get("enable_dashed_lines", True))
+            display = Open3DDisplay(map_size=(config["map"]["width"], config["map"]["height"]),
+                                    obj_model_path=None, enable_trails=enable_trails, enable_dashed_lines=_dashed)
+            if hasattr(display, "set_config"):
+                display.set_config(config)   # S8b-4d：让 display 用合并后的配置
             display.open_window()
             display._init_map_data()
-        except Exception as exc:
-            LOGGER.warning("Open3D initialization failed, running headless: %s", exc)
+        except Exception:
+            LOGGER.exception("Open3D initialization failed; running headless")
             display = None
+
+    # S6.9a：headless 也建同一份 MapGrid，保证与 GUI 用同一套几何
+    headless_grid = None
+    if display is None:
+        try:
+            from utils.background_loader import load_background   # S8-0：与 GUI 同一后端
+            _bg = load_background(config)
+            headless_grid = _bg.grid
+            LOGGER.info("Headless map grid (%s): %s", _bg.kind, _bg.grid.obstacle_grid.shape)
+        except Exception as exc:
+            LOGGER.warning("Headless map grid failed: %s", exc)
+    if display is None and headless_grid is None:
+        raise RuntimeError(
+            "headless map grid unavailable; check visual.background_asset / default OBJ")
+    active_grid = display.map_grid if (display is not None and getattr(display, "map_grid", None) is not None) else headless_grid
+    # S8b-4k-1/S8b-6a：取背景对象（地面高度 / 地形 surface）
+    _bg_obj = getattr(display, "background", None) if display is not None else None
+    if _bg_obj is None:
+        try:
+            from utils.background_loader import load_background as _lb
+            _bg_obj = _lb(config)
+        except Exception:
+            _bg_obj = None
+    _surface = getattr(_bg_obj, "surface", None) if _bg_obj is not None else None
+    # S9b-1：有地形时关闭 2D 规划/避障（保 FPS），只靠地形钳制
+    _move_grid = None if _surface is not None else active_grid
+    _gmode = str((config.get("visual", {}) or {}).get("ground_mode", "plane") or "plane").lower()
+    if _gmode != "plane" and _bg_obj is not None and getattr(_bg_obj, "has_ground", False):
+        config.setdefault("visual", {})["ground_z"] = float(_bg_obj.ground_z)
+    _apply_scene_scale(config, active_grid, base_manager, surface=_surface)   # S8b-4f/6a
+    # S9b：非 plane 场景把基地/雷达抬到 ground_z（city 这类未启用 scale_auto 的场景）
+    _gz_cfg = float((config.get("visual", {}) or {}).get("ground_z") or 0.0)
+    if _gmode != "plane" and _gz_cfg > 0.0:
+        _bp = list((config.get("base") or {}).get("position", [0.0, 0.0, 0.0]))
+        if abs(float(_bp[2]) - _gz_cfg) > 1e-6:
+            _bp[2] = _gz_cfg
+            config.setdefault("base", {})["position"] = _bp
+            if base_manager is not None:
+                base_manager.position = list(_bp)
 
     fps = config["simulation"]["fps"]
     frame_time = 1.0 / fps
-    start_time = time.time()
     duration = config["simulation"]["duration"]
+    # S4.5：仿真时间 = 帧号 / fps（不再用墙钟），同 seed 才可复现
+    total_frames = int(round(duration * fps)) if duration and duration > 0 else None
+    frame_idx = 0
     plan_speed = float(config.get("path_planning", {}).get("plan_speed", 30.0))
-    min_flight_altitude = float(config.get("simulation", {}).get("min_flight_altitude", 5.0))
+    _ground_z = float((config.get("visual", {}) or {}).get("ground_z") or 0.0)
+    min_flight_altitude = _ground_z + float(config.get("simulation", {}).get("min_flight_altitude", 5.0))
+    if _ground_z > 0:
+        LOGGER.info("[Ground] ground_z=%.2f min_flight_altitude=%.2f", _ground_z, min_flight_altitude)
     # 生成间隔支持从配置读取，便于做小规模仿真
     spawn_min = config.get("simulation", {}).get("spawn_interval_min", 1.0)
     spawn_max = config.get("simulation", {}).get("spawn_interval_max", 3.0)
@@ -1136,6 +1359,20 @@ def run_simulation(config: dict):
     ard_check_interval = 0.5
     ard_check_timer = 0.0
     base_position = config["base"]["position"]   # 例如 [0, 0, 0]
+    global _SCOUT_DETECT_RADIUS, _SCOUT_RATIO_WHEN_ALL_DOWN
+    _def_cfg = config.get("defense", {}) or {}
+    _SCOUT_DETECT_RADIUS = float(_def_cfg.get("scout_detect_radius", 500.0))
+    _SCOUT_RATIO_WHEN_ALL_DOWN = float(_def_cfg.get("scout_ratio_when_all_radars_down", 0.20))
+    global _DEFENSE_PATROL_RADIUS, _DEFENSE_INTERCEPT_RADIUS
+    _DEFENSE_PATROL_RADIUS = float(_def_cfg.get("patrol_radius", 120.0) or 120.0)
+    _DEFENSE_INTERCEPT_RADIUS = float(_def_cfg.get("local_intercept_radius", 250.0) or 250.0)
+    # S5a：display 就绪后部署雷达（headless 时 map_grid=None）
+    init_radars(config, map_grid=active_grid,
+                base_position=base_position, surface=_surface)
+    if _surface is None:
+        for _r in get_radars():   # S8b-4j：无地形时雷达抬到街道面
+            _r.position[2] = float(base_position[2])
+    if display is not None and hasattr(display, "set_radars"): display.set_radars(get_radars(), render=bool((config.get("radar") or {}).get("render", True)))
 
     #将帧率fps的值设置为配置中simulation-fps的值
     #frame_time 为一帧所持续的时间
@@ -1150,11 +1387,25 @@ def run_simulation(config: dict):
     # 改为补足式后，计算快时仍锁定 fps 上限，计算慢时不再额外叠加等待。
     frame_start = time.perf_counter()
     try:
-        while (duration <= 0 or time.time() - start_time < duration) and not base_manager.is_destroyed():
+        while (total_frames is None or frame_idx < total_frames) and not base_manager.is_destroyed():
+            # S7c：暂停时帧号/sim_elapsed 不前进，只跑 GUI 事件循环
+            if display is not None and getattr(display, "paused", False):
+                if not display.app.run_one_tick():
+                    display.is_open = False
+                    break
+                if hasattr(display, "process_commands"):
+                    display.process_commands()   # 暂停时命令仍可执行（S7d）
+                time.sleep(frame_time)
+                continue
+            frame_idx += 1
+            sim_elapsed = frame_idx / fps
             # 当 duration<=0 时表示无限运行，否则按配置时长运行, 同时如果基地被摧毁了也要结束仿真
 
             #1.碰撞检测与处理
-            collisions = detect_collisions(drones)  # 收集这一帧中发生碰撞的无人机的列表"""
+            collisions = detect_collisions(
+                drones,
+                min_distance=float(config.get("simulation", {}).get("collision_min_distance", 8.0)),
+            )  # 收集这一帧中发生碰撞的无人机的列表"""
             if collisions:
                 resolve_collisions(collisions)  #如果在这一帧中发生了碰撞, 那么对发生碰撞的无人机对执行resolve_collisions中的碰撞处理函数"""
 
@@ -1165,6 +1416,12 @@ def run_simulation(config: dict):
             #3. 更新坠毁无人机的状态
             for drone in drones:
                 if drone.destroyed:  #如果无人机被判定摧毁
+                    drone._path_follower = None   # 死亡即清，避免陈旧 follower 残留
+                    drone._cbs_path = None
+                    drone._cbs_goal = None
+                    if not getattr(drone, "_kill_counted", False):
+                        drone._kill_counted = True
+                        _KILL_STATS["attacker" if is_offensive_type(drone.drone_type) else "defender"] += 1
                     if drone.falling:   #如果无人机还在"falling"的过程中
                         drone.update_fall(frame_time)   #更新它的falling状态
                     elif drone.impact:  #如果无人机已经落地
@@ -1178,20 +1435,9 @@ def run_simulation(config: dict):
             alive_drones = [d for d in drones if not d.destroyed]
 
             # ---- 记录无人机数量峰值 ----
-            sim_elapsed = time.time() - start_time
             _update_drone_count_peak(drones, sim_elapsed)
 
-            #5.5 反辐射无人机自毁检查（每 0.5 秒集中检查一次）
-            ard_check_timer += frame_time
-            if ard_check_timer >= ard_check_interval:
-                ard_check_timer = 0.0
-                for drone in alive_drones:
-                    if isinstance(drone, AntiRadiationDrone) and drone.is_alive():
-                        if drone.check_self_destruct(base_position):
-                            LOGGER.info(
-                                "AntiRadiation drone %s self-destructed near base at %s",
-                                drone.name, drone.position,
-                            )
+            #5.5 ARD 的雷达撞击判定已并入 update_chase_strategy 的进攻方循环
 
             #6. 更新存活无人机的追逐策略
             # 将 display.map_grid 传入路径规划模块；若 display 不存在则传入 None
@@ -1199,26 +1445,30 @@ def run_simulation(config: dict):
                 alive_drones,
                 base_position,
                 _ASSIGNMENT_CONFIG,
-                map_grid=(display.map_grid if display is not None else None),
+                map_grid=_move_grid,
                 base_position=base_position,
                 sim_time=sim_elapsed,
                 plan_speed=plan_speed,
             ) #进攻方的目标点暂时设定为基地位置
             update_path_followers(alive_drones, sim_elapsed)
 
-            #6.5 检测 EW 无人机，生成 AntiEW 应对
-            _spawn_anti_ew_if_needed(
-                config, alive_drones, base_position,
-                map_grid=(display.map_grid if display is not None else None),
-            )
             # 更新每架无人机的追逐策略 """
 
             #7. 更新存活无人机的位置
+            #7.0 S8b-6a-1：移动前先抬到地表以上，避免 move_drone 把机体按到台地内部
+            if _surface is not None and getattr(_surface, "valid", False):
+                for drone in alive_drones:
+                    try:
+                        floor_z = float(_surface.height_at(drone.position[0], drone.position[1])) + 5.0
+                        if float(drone.position[2]) < floor_z:
+                            drone.position[2] = floor_z
+                    except Exception:
+                        pass
             for drone in alive_drones:
                 move_drone(
                     drone,
                     frame_time,
-                    map_grid=(display.map_grid if display is not None else None),
+                    map_grid=_move_grid,
                     min_altitude=min_flight_altitude,
                 )
             #对在alive_drone列表中(也就是确认存活的)无人机, 执行位置更新操作"""
@@ -1235,15 +1485,27 @@ def run_simulation(config: dict):
                 next_spawn_time = random.uniform(spawn_min, spawn_max)
                 spawn_random_drone(
                     config, drones, base_position,
-                    map_grid=(display.map_grid if display is not None else None),
+                    map_grid=active_grid,
                 )
 
             #10. 平衡防守方数量
             balance_defenders(
                 config, drones,
                 base_positions=[base_position],
-                map_grid=(display.map_grid if display is not None else None),
+                map_grid=active_grid,
             )
+
+            #7.5 S8b-6a：防钻山——有地形时保证 z >= 地表 + 5（放在生成/补员之后，覆盖新机）
+            if _surface is not None and getattr(_surface, "valid", False):
+                for drone in drones:          # 用 drones（含本帧新生成的），避免漏钳
+                    if drone.destroyed:
+                        continue
+                    try:
+                        floor_z = float(_surface.height_at(drone.position[0], drone.position[1])) + 5.0
+                        if float(drone.position[2]) < floor_z:
+                            drone.position[2] = floor_z
+                    except Exception:
+                        pass
 
             detections = []
             #雷达模块已移除，进攻方目标全局可知
@@ -1257,6 +1519,7 @@ def run_simulation(config: dict):
                     # Run GUI event loop tick
                     if not display.app.run_one_tick():
                         LOGGER.info("GUI event loop ended.")
+                        display.is_open = False   # 防止 finally 对已关窗口再 close（D-021）
                         break
                 except Exception:
                     LOGGER.exception("Display update failed; switching to headless")
@@ -1268,15 +1531,37 @@ def run_simulation(config: dict):
                     time.sleep(frame_time)
                     continue
             elapsed = time.perf_counter() - frame_start
-            if elapsed < frame_time:
-                time.sleep(frame_time - elapsed)
+            if display is not None and elapsed < frame_time:
+                time.sleep(frame_time - elapsed)   # GUI 保 30 fps；headless 全速
             frame_start = time.perf_counter()
     finally:
+        LOGGER.info("[Avoid] blocked=%d detour=%d climb=%d",
+                    _AVOID_STATS["blocked"], _AVOID_STATS["detour"], _AVOID_STATS["climb"])
         _print_drone_count_report()
-        if display is not None:
-            display.close_window()
-            #如果上面的try中发生错误, 则直接执行finally中的代码, 使仿真出错时可以正常退出程序"""
+        sys.stdout.flush()
+        if display is not None and hasattr(display, "window"):
+            # 仅真实 GUI（有 window）走硬退出；诊断桩/headless 正常 return
+            try:
+                if getattr(display, "is_open", False):
+                    display.close_window()
+            except Exception:
+                pass
+            sys.stdout.flush()
+            os._exit(0)   # GUI：绕过 Filament teardown（D-021/S7e）
+            #如果上面的try中发生错误, 则直接执行finally中的代码, 使仿真出错时可以正常退出程序
 
+    return {
+        "base_health": float(base_manager.health),
+        "base_destroyed": bool(base_manager.is_destroyed()),
+        "base_hits": int(getattr(base_manager, "hit_count", 0)),
+        "frames": int(frame_idx),
+        "sim_seconds": round(frame_idx / fps, 2),
+        "attackers_killed": _KILL_STATS["attacker"],
+        "defenders_killed": _KILL_STATS["defender"],
+        "radars": [{"name": r.name, "health": float(r.health),
+                    "destroyed": bool(r.destroyed), "hits": int(r.hit_count)}
+                   for r in get_radars()],
+    }
 
 
 if __name__ == "__main__":

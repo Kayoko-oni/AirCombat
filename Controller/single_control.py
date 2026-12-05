@@ -19,6 +19,25 @@ except Exception:
     PathTracker = None
 
 
+# S9c：绕行/爬升统计（main 在仿真结束时打印，不参与评分）
+_AVOID_STATS = {"blocked": 0, "detour": 0, "climb": 0}
+_AVOID_SIDE_HOLD_FRAMES = 15      # 侧向选择保持 ~0.5 s（30 fps）
+
+
+def _cell_occupied(grid, x, y) -> bool:
+    try:
+        return bool(grid.is_occupied(x, y))
+    except Exception:
+        return False
+
+
+def _roof_at(grid, x, y) -> float:
+    try:
+        return float(grid.get_max_height_at_world(x, y))
+    except Exception:
+        return 0.0
+
+
 def move_drone(drone: BaseDrone, delta_time: float, map_grid=None,
                min_altitude: float = 5.0) -> None:
     """ 对目标无人机进行移动, 参数为一个无人机对象以及delta_time步长, 直接修改无人机对象, 不返回值 """
@@ -30,46 +49,83 @@ def move_drone(drone: BaseDrone, delta_time: float, map_grid=None,
     if drone.position[2] < min_altitude:
         drone.position[2] = float(min_altitude)
 
-    # ===== 建筑体避让 =====
-    # 2D 网格只记录建筑 footprint 和楼顶高度。若下一步水平位置落进建筑 footprint，
-    # 且高度还没到楼顶+安全余量，就禁止这帧的水平移动，并强制向上爬升。
-    # 进攻方（PathTracker/直追）和防守方（CBS/PathFollower）都走这里。
+    safety = 5.0
     if map_grid is not None and hasattr(map_grid, "is_occupied"):
         try:
             new_x, new_y, new_z = drone.position
-            if map_grid.is_occupied(new_x, new_y):
-                roof = float(map_grid.get_max_height_at_world(new_x, new_y))
-                safety = 5.0
-                if new_z < roof + safety:
-                    old_x, old_y, old_z = old_position
-                    old_roof = float(map_grid.get_max_height_at_world(old_x, old_y))
-                    old_inside = (map_grid.is_occupied(old_x, old_y)
-                                  and old_z < old_roof + safety)
-                    if (not old_inside) or map_grid.is_occupied(new_x, new_y):
-                        drone.position[0] = old_x
-                        drone.position[1] = old_y
-                    # 直接给 z 增量，避免控制器下一帧把 vz 设回下降导致贴墙抽动
-                    drone.position[2] = min(350.0, float(drone.position[2]) + 20.0 * delta_time)
+            old_x, old_y, old_z = old_position
+            new_occ = _cell_occupied(map_grid, new_x, new_y)
+            if new_occ and new_z < _roof_at(map_grid, new_x, new_y) + safety:
+                _AVOID_STATS["blocked"] += 1
+                # ---- B1：横向绕行（优先）----
+                dx, dy = new_x - old_x, new_y - old_y
+                if dx * dx + dy * dy < 1e-9:
+                    dx, dy = float(drone.velocity[0]), float(drone.velocity[1])
+                dist = math.hypot(dx, dy)
+                if dist < 1e-9:
+                    dx, dy, dist = 1.0, 0.0, 1.0
+                ux, uy = dx / dist, dy / dist
+                # 保持上次侧向 0.5 s，避免左右抖动
+                order = [1, -1]
+                if getattr(drone, "_avoid_side_left", 0) > 0 and getattr(drone, "_avoid_side", 1) < 0:
+                    order = [-1, 1]
+                step = max(2.0, float(getattr(drone, "max_speed", 10.0)) * float(delta_time))
+                chosen = None
+                for side in order:
+                    for degs in (45.0, 90.0):
+                        ang = math.radians(degs * side)
+                        ca, sa = math.cos(ang), math.sin(ang)
+                        vx = ux * ca - uy * sa
+                        vy = ux * sa + uy * ca
+                        for probe in (10.0, 20.0, 30.0):
+                            if (_cell_occupied(map_grid, old_x + vx * probe, old_y + vy * probe)):
+                                continue
+                            # 本帧实际侧移点也必须自由，否则会侧移进楼里触发楼顶钉扎
+                            if _cell_occupied(map_grid, old_x + vx * step, old_y + vy * step):
+                                continue
+                            chosen = (side, vx, vy)
+                            break
+                        if chosen:
+                            break
+                    if chosen:
+                        break
+                if chosen is not None:
+                    side, vx, vy = chosen
+                    drone.position[0] = old_x + vx * step
+                    drone.position[1] = old_y + vy * step
+                    drone.position[2] = new_z            # 不改高度
+                    drone.velocity[0] = vx * float(getattr(drone, "max_speed", 10.0))
+                    drone.velocity[1] = vy * float(getattr(drone, "max_speed", 10.0))
+                    drone.velocity[2] = max(0.0, float(drone.velocity[2]))
+                    drone._avoid_side = side
+                    drone._avoid_side_left = _AVOID_SIDE_HOLD_FRAMES
+                    _AVOID_STATS["detour"] += 1
+                else:
+                    # ---- 四向都挡：回退到"撤销水平 + 爬升" ----
+                    drone.position[0] = old_x
+                    drone.position[1] = old_y
+                    drone.position[2] = min(350.0, float(new_z) + 20.0 * float(delta_time))
                     drone.velocity[2] = max(float(drone.velocity[2]), 20.0)
-        except Exception:
-            pass
+                    _AVOID_STATS["climb"] += 1
 
-        # 兜底：碰撞分离等外部逻辑可能已把位置推进 footprint
-        try:
+            # ---- B2：楼顶防抖 ----
             x, y, z = drone.position
-            if map_grid.is_occupied(x, y):
-                roof = float(map_grid.get_max_height_at_world(x, y))
-                safety = 5.0
+            if _cell_occupied(map_grid, x, y):
+                roof = _roof_at(map_grid, x, y)
                 if z < roof + safety:
-                    old_x, old_y, old_z = old_position
-                    old_roof = float(map_grid.get_max_height_at_world(old_x, old_y))
-                    old_inside = (map_grid.is_occupied(old_x, old_y)
-                                  and old_z < old_roof + safety)
-                    if not old_inside:
-                        x, y = old_x, old_y
-                    z = min(350.0, float(z) + 20.0 * delta_time)
-                    drone.position = [float(x), float(y), float(z)]
-                    drone.velocity[2] = max(float(drone.velocity[2]), 20.0)
+                    # 已在楼内：直接钉到楼顶+5，避免"上爬→下降"抖动
+                    drone.position[2] = roof + safety
+                    drone.velocity[2] = max(0.0, float(drone.velocity[2]))
+                    _AVOID_STATS["climb"] += 1
+                else:
+                    # 在楼顶上方：允许水平移动，但禁止下降
+                    if float(drone.position[2]) < float(old_z) - 1e-6:
+                        drone.position[2] = float(old_z)
+                    drone.velocity[2] = max(0.0, float(drone.velocity[2]))
+            # 离开 footprint 后才允许下降（不做额外处理）
+
+            if getattr(drone, "_avoid_side_left", 0) > 0:
+                drone._avoid_side_left = int(drone._avoid_side_left) - 1
         except Exception:
             pass
     if drone.position[2] < min_altitude:
