@@ -1,4 +1,6 @@
 from typing import List
+import copy
+import ctypes
 import logging
 import numpy as np
 
@@ -14,10 +16,10 @@ from drones.base_drone import BaseDrone
 from Visual.render_utils import (
     create_drone_mesh,
     create_path_line,
-    create_explosion_mesh,
     create_drone_model_mesh,
     create_guts_base_mesh,
     create_dashed_line,
+    load_explosion_frames,
 )
 
 
@@ -53,6 +55,9 @@ class Open3DDisplay:
             else _vis.get("geometry_update_every", 4)))     # D1：每 N 帧重建轨迹/虚线
         self.minimal_mode = bool(
             minimal_mode if minimal_mode is not None else _vis.get("minimal_mode", False))  # D2
+        self._window_icon_applied = False
+        self._window_icon_handles = []
+        self._window_icon_path = _vis.get("window_icon")
         self._frame_counter = 0
 
         self.o3d = o3d
@@ -65,6 +70,11 @@ class Open3DDisplay:
         self.map_size = map_size
         self.app = self.gui.Application.instance
         self.app.initialize()
+        try:
+            if os.name == "nt":
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AirCombat")
+        except Exception:
+            pass
         self.window = self.app.create_window("AirCombat", 1024, 768)
         self.scene_widget = self.gui.SceneWidget()
         self.scene_widget.scene = self.rendering.Open3DScene(self.window.renderer)
@@ -90,6 +100,9 @@ class Open3DDisplay:
         self._radar_indicator_info = {}   # 雷达绿色箭头的基准位置/浮动参数
         self.active_effects = {}       # 特效信息: key -> dict
         self._effect_handled = set()   # 已经创建过特效的无人机名称（避免重复创建）
+        self._explosion_frames_loaded = False
+        self._explosion_frames = None
+        self._explosion_texture = None
 
         # ── 美化 HUD：多标签堆叠面板（纯 ASCII，无 Unicode 方框）──
         # 颜色常量
@@ -132,16 +145,6 @@ class Open3DDisplay:
             lbl.background_color = self._hud_bg
             self.window.add_child(lbl)
             self._hud_labels[key] = lbl
-
-        # S7b-E：路径开关按钮（终端抢焦点时仍可用）
-        self._paths_button = None
-        try:
-            self._paths_button = self.gui.Button("Paths (T)")
-            self._paths_button.set_on_clicked(self._toggle_paths)
-            self.window.add_child(self._paths_button)
-        except Exception as exc:
-            print(f"[HUD] paths button unavailable: {exc}")
-            self._paths_button = None
 
         # S7c：底部命令栏（TextEdit + Run + 反馈行）
         self._cmd_queue = []
@@ -355,7 +358,69 @@ class Open3DDisplay:
         self.scene_widget.set_on_key(self._key_callback)
         self.window.set_on_key(self._on_window_key)
         self.window.set_on_layout(self._on_layout)
+        # Set the native icon before the taskbar button is created; doing it
+        # after show() leaves the taskbar button on Python's default icon.
+        self._apply_window_icon()
         self.window.show(True)
+        self._apply_window_icon()
+
+    def _apply_window_icon(self):
+        """Set the native Win32 title-bar/taskbar icon (Open3D has no API)."""
+        if self._window_icon_applied or os.name != "nt" or not self._window_icon_path:
+            return
+        try:
+            p = Path(str(self._window_icon_path))
+            if not p.is_absolute():
+                p = Path(__file__).resolve().parents[1] / p
+            if not p.exists():
+                LOGGER.warning("window icon not found: %s", p)
+                self._window_icon_applied = True
+                return
+
+            user32 = ctypes.windll.user32
+            user32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+            user32.FindWindowW.restype = ctypes.c_void_p
+            hwnd = user32.FindWindowW(None, "AirCombat")
+            if not hwnd:
+                return
+
+            user32.LoadImageW.argtypes = [
+                ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint,
+                ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+            ]
+            user32.LoadImageW.restype = ctypes.c_void_p
+            IMAGE_ICON = 1
+            LR_LOADFROMFILE = 0x00000010
+            LR_DEFAULTSIZE = 0x00000040
+            hicon = user32.LoadImageW(
+                None, str(p), IMAGE_ICON, 0, 0,
+                LR_LOADFROMFILE | LR_DEFAULTSIZE,
+            )
+            if not hicon:
+                LOGGER.warning("failed to load window icon: %s", p)
+                self._window_icon_applied = True
+                return
+
+            user32.SendMessageW.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p
+            ]
+            WM_SETICON = 0x0080
+            ICON_SMALL = 0
+            ICON_BIG = 1
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon)
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon)
+            try:
+                user32.SetClassLongPtrW.argtypes = [
+                    ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p
+                ]
+                user32.SetClassLongPtrW(hwnd, -14, hicon)  # GCLP_HICON
+                user32.SetClassLongPtrW(hwnd, -34, hicon)  # GCLP_HICONSM
+            except Exception:
+                pass
+            self._window_icon_handles.append(hicon)
+            self._window_icon_applied = True
+        except Exception:
+            LOGGER.exception("window icon setup failed")
 
     def _add_ground_plane(self):
         # S8b-4k：模型自带地面时可跳过灰板
@@ -533,6 +598,61 @@ class Open3DDisplay:
             self.scene_widget.scene.set_geometry_transform("base_indicator", mat)
         except Exception:
             pass
+
+
+    def _get_explosion_frames(self):
+        """懒加载 timeframe_explosion 的 12 个静态层。"""
+        if self._explosion_frames_loaded:
+            return self._explosion_frames
+        self._explosion_frames_loaded = True
+        _vis = (self._config or {}).get("visual") or {}
+        asset = _vis.get("explosion_asset")
+        if not asset:
+            LOGGER.warning("explosion_asset is not configured; explosion effect disabled")
+            return None
+        try:
+            self._explosion_frames, self._explosion_texture = load_explosion_frames(
+                asset,
+                target_span=float(_vis.get("explosion_span", 12.0) or 12.0),
+                max_triangles=int(_vis.get("explosion_max_triangles", 2500) or 2500),
+            )
+            LOGGER.warning("explosion frames loaded: %d from %s (texture=%s)",
+                           len(self._explosion_frames or []), asset,
+                           self._explosion_texture is not None)
+        except Exception:
+            LOGGER.exception("explosion frame asset failed; explosion effect disabled")
+            self._explosion_frames = None
+            self._explosion_texture = None
+        return self._explosion_frames
+
+    def _remove_effect_geometry(self, effect_key, info):
+        names = info.get("keys") or [effect_key]
+        for gname in names:
+            try:
+                self.scene_widget.scene.remove_geometry(gname)
+            except Exception:
+                pass
+        self.active_effects.pop(effect_key, None)
+
+    def _set_frame_explosion(self, effect_key, info, elapsed):
+        """按固定层级间隔缩放 timeframe explosion 的静态层。"""
+        interval = float(info.get("interval", 0.25))
+        start = info["start_pos"]
+        for fi, gname in enumerate(info.get("keys", [])):
+            t = elapsed - fi * interval
+            if fi == 0:
+                scale = 1.0
+            elif t <= 0.0:
+                scale = 0.0
+            else:
+                scale = min(1.0, t / interval)
+            mat = np.eye(4, dtype=np.float64)
+            mat[0, 0] = mat[1, 1] = mat[2, 2] = scale
+            mat[:3, 3] = start
+            try:
+                self.scene_widget.scene.set_geometry_transform(gname, mat)
+            except Exception:
+                pass
 
 
     def set_radars(self, radars, render=True):
@@ -841,8 +961,6 @@ class Open3DDisplay:
     def _on_layout(self, layout_context):
         r = self.window.content_rect
         self.scene_widget.frame = self.gui.Rect(0, 0, r.width, r.height)
-        if getattr(self, "_paths_button", None) is not None:
-            self._paths_button.frame = self.gui.Rect(r.x + 16, r.y + r.height - 44, 120, 28)
         bar_w = int(r.width * 0.42)
         if getattr(self, "_cmd_edit", None) is not None:
             self._cmd_edit.frame = self.gui.Rect(r.x + 16, r.y + r.height - 40, bar_w, 28)
@@ -1068,6 +1186,8 @@ class Open3DDisplay:
     def update(self, drones: List[BaseDrone], detections, base_health: float, base_position):
         if not self.is_open:
             return
+        if not self._window_icon_applied:
+            self._apply_window_icon()
 
         # S7c/S7d：帧边界统一消费命令（pause 时由 main 直接调 process_commands）
         self._last_drones = list(drones)
@@ -1261,87 +1381,66 @@ class Open3DDisplay:
         import time
         now = time.time()
 
-        # 第一步：为刚被摧毁且尚未处理特效的无人机创建特效
+        # 第一步：无人机被摧毁的当帧立刻生成爆炸，不再等待 falling/impact
         for drone in drones:
-            if drone.destroyed:
-                if drone.name in self._effect_handled:
-                    continue
-                effect_key = f"effect_{drone.name}"
-                if drone.impact:
-                    # 爆炸：球体从小到大
-                    explosion_mesh = self.o3d.geometry.TriangleMesh.create_sphere(radius=0.5)
-                    explosion_mesh.compute_vertex_normals()
-                    explosion_mesh.paint_uniform_color(self._color_for_type(drone.drone_type))
-                    self.scene_widget.scene.add_geometry(effect_key, explosion_mesh, self.rendering.MaterialRecord())
-                    self.active_effects[effect_key] = {
-                        'type': 'explosion',
-                        'start_time': now,
-                        'duration': drone.death_effect_duration,
-                        'start_pos': drone.position.copy(),
-                        'mesh': explosion_mesh,
-                        'initial_radius': 0.5,
-                        'final_radius': 6.0
-                    }
-                else:
-                    # 坠落：简单球体，匀加速下落
-                    fall_color = (0.4, 0.4, 0.4)
-                    fall_mesh = self.o3d.geometry.TriangleMesh.create_sphere(radius=3.0)
-                    fall_mesh.compute_vertex_normals()
-                    fall_mesh.paint_uniform_color(fall_color)
-                    self.scene_widget.scene.add_geometry(effect_key, fall_mesh, self.rendering.MaterialRecord())
-                    self.active_effects[effect_key] = {
-                        'type': 'falling',
-                        'start_time': now,
-                        'last_time': now,           # 添加
-                        'start_pos': drone.position.copy(),
-                        'mesh': fall_mesh,
-                        'ground_height': 0.0,
-                        'velocity': 0.0,            # 初速度0
-                        'gravity': -9.8
-                    }
+            if not drone.destroyed:
+                continue
+            effect_key = f"effect_{drone.name}"
+            if effect_key in self.active_effects or drone.name in self._effect_handled:
+                continue
+            _vis = (self._config or {}).get("visual") or {}
+            start_pos = np.array([
+                float(drone.position[0]),
+                float(drone.position[1]),
+                max(float(drone.position[2]),
+                    float(_vis.get("ground_z", 0.0) or 0.0) + 0.5),
+            ], dtype=np.float64)
+            frames = self._get_explosion_frames()
+            if not frames:
+                LOGGER.error("[Explosion] no frames available; effect skipped")
                 self._effect_handled.add(drone.name)
+                continue
+            interval = max(0.02, float(
+                _vis.get("explosion_frame_interval", 0.25) or 0.25))
+            frame_color = tuple(_vis.get(
+                "explosion_color", (1.0, 0.35, 0.08)
+            ))
+            material = self.rendering.MaterialRecord()
+            material.shader = "defaultUnlit"
+            if self._explosion_texture is not None:
+                # 原贴图 + 原 UV；不染色、不覆盖 base_color。
+                material.albedo_img = self._explosion_texture
+            else:
+                material.base_color = tuple(frame_color[:3]) + (1.0,)
+            keys = []
+            for fi, frame_mesh in enumerate(frames):
+                key = f"{effect_key}_f{fi}"
+                mesh_copy = copy.deepcopy(frame_mesh)
+                self.scene_widget.scene.add_geometry(key, mesh_copy, material)
+                keys.append(key)
+            info = {
+                "type": "explosion_frames",
+                "start_time": now,
+                "duration": max(0.2, float(_vis.get(
+                    "explosion_duration", interval * len(frames)
+                ) or (interval * len(frames)))),
+                "start_pos": start_pos,
+                "keys": keys,
+                "interval": interval,
+                "frames": frames,
+            }
+            self.active_effects[effect_key] = info
+            self._set_frame_explosion(effect_key, info, 0.0)
+            self._effect_handled.add(drone.name)
 
         # 第二步：更新所有已存在的特效
         for effect_key, info in list(self.active_effects.items()):
             elapsed = now - info['start_time']
-            if info['type'] == 'explosion':
+            if info['type'] == 'explosion_frames':
                 if elapsed >= info['duration']:
-                    self.scene_widget.scene.remove_geometry(effect_key)
-                    del self.active_effects[effect_key]
+                    self._remove_effect_geometry(effect_key, info)
                     continue
-                t = elapsed / info['duration']
-                radius = info['initial_radius'] + (info['final_radius'] - info['initial_radius']) * t
-                scale = radius / info['initial_radius']
-                mat = np.eye(4, dtype=np.float64)
-                mat[0,0] = scale
-                mat[1,1] = scale
-                mat[2,2] = scale
-                mat[:3, 3] = info['start_pos']
-                self.scene_widget.scene.set_geometry_transform(effect_key, mat)
-            elif info['type'] == 'falling':
-                # 获取上次更新时间（如果没有，则用 start_time）
-                if 'last_time' not in info:
-                    info['last_time'] = info['start_time']
-                    info['velocity'] = 0.0
-                dt = now - info['last_time']
-                if dt > 0.05:  # 限制最大时间步长，避免跳跃过大
-                    dt = 0.05
-                # 更新速度：v = v + g * dt，限制最大速度 -15.0 m/s
-                info['velocity'] += info['gravity'] * dt
-                if info['velocity'] < -15.0:
-                    info['velocity'] = -15.0
-                # 更新位置
-                new_z = info['start_pos'][2] + info['velocity'] * dt
-                info['start_pos'][2] = new_z   # 更新当前高度，用于下一帧
-                if new_z <= info['ground_height']:
-                    new_z = info['ground_height']
-                    self.scene_widget.scene.remove_geometry(effect_key)
-                    del self.active_effects[effect_key]
-                    continue
-                mat = np.eye(4, dtype=np.float64)
-                mat[:3, 3] = [info['start_pos'][0], info['start_pos'][1], new_z]
-                self.scene_widget.scene.set_geometry_transform(effect_key, mat)
-                info['last_time'] = now
+                self._set_frame_explosion(effect_key, info, elapsed)
 
         # 第三步：清理已经完全移除的无人机的特效记录
         existing_drone_names = {d.name for d in drones}
@@ -1351,8 +1450,11 @@ class Open3DDisplay:
         for effect_key in list(self.active_effects.keys()):
             drone_name = effect_key[7:]  # 去掉 "effect_"
             if drone_name not in existing_drone_names:
-                self.scene_widget.scene.remove_geometry(effect_key)
-                del self.active_effects[effect_key]
+                info = self.active_effects.get(effect_key, {})
+                # 爆炸可以比机体存活时间更长；让它自己按 duration 清理。
+                if info.get("type") == "explosion_frames":
+                    continue
+                self._remove_effect_geometry(effect_key, info)
                 self._effect_handled.discard(drone_name)
 
         # ===== 4. FPS 跟踪和 HUD 更新 =====

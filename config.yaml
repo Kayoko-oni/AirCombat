@@ -145,6 +145,8 @@ drones:
     attack_radius: 15.0     # S5b：撞击雷达的判定半径（米）
 
 visual:
+  # 运行窗口/任务栏图标
+  window_icon: Data/assets/icon/R.ico
   # S1：可视化稳定性
   background_backend: model                        # S8b-2：切换 city.glb（多材质）
   background_asset: Data/maps/city.glb             # S8b-2：训练场景
@@ -165,6 +167,13 @@ visual:
   base_indicator_bob: true
   base_indicator_bob_amplitude: 2.5   # 上下浮动幅度（米）
   base_indicator_bob_period: 1.8      # 一个来回周期（秒），比原来稍快
+  # 爆炸特效：timeframe_explosion 的 12 层静态帧
+  explosion_asset: Data/models/effects/timeframe_explosion
+  explosion_span: 26.64
+  explosion_max_triangles: 10000
+  explosion_color: [1.0, 0.35, 0.08]
+  explosion_frame_interval: 0.25
+  explosion_duration: 3.5
   enable_trails: false
   enable_dashed_lines: false     # D3：原 main.py 硬编码 True，改为读配置
   show_origin_axes: false        # 原点三色坐标轴；调试坐标系时改 true

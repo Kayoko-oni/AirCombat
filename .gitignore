@@ -220,3 +220,6 @@ cmake_install.cmake
 
 # S8b-1: 3D 场景资产不入库（体积大）
 Data/maps/*.glb
+
+# 爆炸序列帧必须保留 OBJ/UV，否则只能回退到无贴图 PLY
+!Data/models/effects/timeframe_explosion/*.obj

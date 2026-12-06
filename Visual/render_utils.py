@@ -147,6 +147,84 @@ def create_defender_model_mesh(color=(0.2, 0.8, 0.2), target_span=12.0):
     return combined
 
 
+_EXPLOSION_FRAME_CACHE = {}
+
+
+def load_explosion_frames(asset_dir, target_span=12.0, max_triangles=2500):
+    """Load the textured OBJ explosion layers (fallback: static PLY).
+
+    Textured OBJ keeps the atlas UVs, so the original smoke/fire texture is
+    preserved instead of painting every layer a solid color. The source
+    `timeframe_explosion` is already Z-up, so no axis rotation is applied.
+    """
+    import open3d as o3d
+    import numpy as np
+
+    key = (str(asset_dir), float(target_span), int(max_triangles))
+    cached = _EXPLOSION_FRAME_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    p = Path(str(asset_dir))
+    if not p.is_absolute():
+        p = Path(__file__).resolve().parents[1] / p
+    obj_files = sorted(p.glob("frame_*.obj"))
+    ply_files = [] if obj_files else sorted(p.glob("frame_*.ply"))
+    files = obj_files or ply_files
+    if not files:
+        raise ValueError(f"no explosion frame OBJ/PLY under {p}")
+
+    meshes = []
+    texture = None
+    for f in files:
+        if f.suffix.lower() == ".obj":
+            model = o3d.io.read_triangle_model(str(f))
+            if not model.meshes:
+                continue
+            mesh = model.meshes[0].mesh
+            if texture is None and model.materials:
+                try:
+                    texture = model.materials[0].albedo_img
+                except Exception:
+                    texture = None
+        else:
+            mesh = o3d.io.read_triangle_mesh(str(f))
+        if mesh.is_empty():
+            continue
+        if f.suffix.lower() != ".obj":
+            # These cleanups do not preserve textured OBJ UV seams.
+            mesh.remove_duplicated_vertices()
+            mesh.remove_degenerate_triangles()
+        if int(max_triangles) > 0 and len(mesh.triangles) > int(max_triangles):
+            try:
+                mesh = mesh.simplify_quadric_decimation(int(max_triangles))
+            except Exception:
+                pass
+        mesh.compute_vertex_normals()
+        meshes.append(mesh)
+    if not meshes:
+        raise ValueError(f"empty explosion frames under {p}")
+
+    lo = np.array([np.inf, np.inf, np.inf])
+    hi = np.array([-np.inf, -np.inf, -np.inf])
+    for mesh in meshes:
+        bb = mesh.get_axis_aligned_bounding_box()
+        lo = np.minimum(lo, bb.min_bound)
+        hi = np.maximum(hi, bb.max_bound)
+    size = hi - lo
+    max_dim = float(max(size[0], size[1], size[2]))
+    scale = float(target_span) / max_dim if max_dim > 1e-9 else 1.0
+    cx = (lo[0] + hi[0]) / 2.0
+    cy = (lo[1] + hi[1]) / 2.0
+    for mesh in meshes:
+        mesh.scale(scale, center=(0.0, 0.0, 0.0))
+        mesh.translate([-cx * scale, -cy * scale, -lo[2] * scale])
+
+    result = (meshes, texture)
+    _EXPLOSION_FRAME_CACHE[key] = result
+    return result
+
+
 def load_base_asset_mesh(asset_path, target_span=25.0,
                          color=(0.55, 0.50, 0.38)):
     """Load a static PLY/OBJ base model, align Z-up, bottom at z=0.
@@ -351,15 +429,6 @@ def create_dashed_line(start, end, color=(1.0, 0.8, 0.0), dash_length=8.0, gap_l
     colors = [list(color) for _ in range(len(lines))]
     line_set.colors = o3d.utility.Vector3dVector(colors)
     return line_set
-
-
-def create_explosion_mesh(position, timer, duration, color=(1.0, 0.5, 0.0)):
-    radius = 3.0 + 6.0 * min(1.0, timer / max(duration, 1e-3))
-    sphere = o3d.geometry.TriangleMesh.create_sphere(radius=radius)
-    sphere.compute_vertex_normals()
-    sphere.paint_uniform_color(color)
-    sphere.translate(position)
-    return sphere
 
 def create_guts_base_mesh(position): #添加基地模型
     import open3d as o3d
