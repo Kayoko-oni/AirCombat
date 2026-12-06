@@ -1,3 +1,6 @@
+import copy
+from pathlib import Path
+
 import open3d as o3d
 import numpy as np
 
@@ -12,10 +15,204 @@ def create_drone_mesh(position, color=(1.0, 0.0, 0.0)):
     sphere.translate(position)
     return sphere
 
-def create_drone_model_mesh(position=None, color=(1.0, 0.0, 0.0)):
-    """创建中心在原点的无人机模型（位置参数仅用于兼容，实际不平移）"""
+_DRONE_ASSET_CACHE = {}
+
+
+def load_drone_asset_mesh(asset_path, target_span=6.0, max_triangles=4000,
+                          color=None):
+    """Load one GLB/OBJ drone model, normalize it to the current drone convention.
+
+    - glTF is Y-up; the simulation is Z-up, so rotate X +90°.
+    - center at origin and scale the largest dimension to `target_span`.
+    - decimate to keep tens of drones cheap to render.
+    """
+    key = (str(asset_path), float(target_span), int(max_triangles))
+    cached = _DRONE_ASSET_CACHE.get(key)
+    if cached is None:
+        p = Path(str(asset_path))
+        if not p.is_absolute():
+            p = Path(__file__).resolve().parents[1] / p
+        mesh = None
+        # GLB/GLTF: use TriangleModel first. It is the same backend used for
+        # city/coast backgrounds and avoids read_triangle_mesh failing on
+        # skinned / material-extension glTF files.
+        if p.suffix.lower() in {".glb", ".gltf"}:
+            try:
+                model = o3d.io.read_triangle_model(str(p))
+                merged = o3d.geometry.TriangleMesh()
+                for item in getattr(model, "meshes", []):
+                    merged += item.mesh
+                mesh = merged
+            except Exception:
+                mesh = None
+        if mesh is None or mesh.is_empty():
+            try:
+                mesh = o3d.io.read_triangle_mesh(str(p))
+            except Exception:
+                mesh = None
+        if mesh is None or mesh.is_empty():
+            raise ValueError(f"drone asset is empty or unsupported: {p}")
+        mesh.remove_duplicated_vertices()
+        mesh.remove_degenerate_triangles()
+        # glTF Y-up -> simulation Z-up
+        R = mesh.get_rotation_matrix_from_xyz((np.pi / 2.0, 0.0, 0.0))
+        mesh.rotate(R, center=(0.0, 0.0, 0.0))
+        mesh.compute_vertex_normals()
+        bb = mesh.get_axis_aligned_bounding_box()
+        size = bb.max_bound - bb.min_bound
+        max_dim = float(max(size[0], size[1], size[2]))
+        if max_dim > 1e-9:
+            mesh.scale(float(target_span) / max_dim, center=(0.0, 0.0, 0.0))
+        bb = mesh.get_axis_aligned_bounding_box()
+        c = bb.get_center()
+        mesh.translate([-float(c[0]), -float(c[1]), -float(c[2])])
+        if int(max_triangles) > 0 and len(mesh.triangles) > int(max_triangles):
+            try:
+                mesh = mesh.simplify_quadric_decimation(int(max_triangles))
+            except Exception:
+                pass
+        mesh.compute_vertex_normals()
+        _DRONE_ASSET_CACHE[key] = mesh
+    out = copy.deepcopy(_DRONE_ASSET_CACHE[key])
+    if color is not None:
+        out.paint_uniform_color(color)
+    return out
+
+
+def create_defender_model_mesh(color=(0.2, 0.8, 0.2), target_span=12.0):
+    """程序化防守方六旋翼：宽机体 + 六臂，和不规则的进攻方 GLB 区分。"""
     import open3d as o3d
     import numpy as np
+
+    arm_length = 6.2
+    arm_width = 0.62
+    arm_height = 0.32
+    combined = o3d.geometry.TriangleMesh()
+
+    body = o3d.geometry.TriangleMesh.create_box(width=4.4, height=3.2, depth=1.7)
+    body.translate([-2.2, -1.6, -0.85])
+    body.paint_uniform_color((0.28, 0.31, 0.35))
+    top = o3d.geometry.TriangleMesh.create_box(width=2.3, height=1.8, depth=0.7)
+    top.translate([-1.15, -0.9, 0.55])
+    top.paint_uniform_color((0.18, 0.21, 0.25))
+    combined += body
+    combined += top
+
+    for k in range(6):
+        angle = 2.0 * np.pi * k / 6.0
+        arm = o3d.geometry.TriangleMesh.create_box(
+            width=arm_length, height=arm_width, depth=arm_height
+        )
+        # extend from the center toward +X, then rotate around Z
+        arm.translate([0.0, -arm_width / 2.0, -arm_height / 2.0])
+        arm.rotate(arm.get_rotation_matrix_from_xyz((0.0, 0.0, angle)),
+                   center=(0.0, 0.0, 0.0))
+        arm.paint_uniform_color((0.45, 0.48, 0.52))
+        combined += arm
+
+        ex = arm_length * np.cos(angle)
+        ey = arm_length * np.sin(angle)
+        rotor = o3d.geometry.TriangleMesh.create_sphere(radius=1.25)
+        vertices = np.asarray(rotor.vertices)
+        vertices[:, 2] *= 0.10
+        rotor.vertices = o3d.utility.Vector3dVector(vertices)
+        rotor.compute_vertex_normals()
+        rotor.translate([ex, ey, 0.0])
+        rotor.paint_uniform_color(color)
+        combined += rotor
+
+        hub = o3d.geometry.TriangleMesh.create_sphere(radius=0.30)
+        hub.translate([ex, ey, 0.08])
+        hub.paint_uniform_color((0.10, 0.10, 0.12))
+        combined += hub
+
+    sensor = o3d.geometry.TriangleMesh.create_sphere(radius=0.72)
+    sensor.translate([0.0, 0.0, 0.95])
+    sensor.paint_uniform_color((0.12, 0.55, 0.58))
+    combined += sensor
+
+    R = combined.get_rotation_matrix_from_xyz((np.pi, 0.0, 0.0))
+    combined.rotate(R, center=(0.0, 0.0, 0.0))
+    combined.compute_vertex_normals()
+    # Independent size control for the defensive procedural model.
+    bb = combined.get_axis_aligned_bounding_box()
+    size = bb.max_bound - bb.min_bound
+    max_dim = float(max(size[0], size[1], size[2]))
+    if target_span and max_dim > 1e-9:
+        combined.scale(float(target_span) / max_dim, center=(0.0, 0.0, 0.0))
+    bb = combined.get_axis_aligned_bounding_box()
+    c = bb.get_center()
+    combined.translate([-float(c[0]), -float(c[1]), -float(c[2])])
+    combined.compute_vertex_normals()
+    return combined
+
+
+def load_base_asset_mesh(asset_path, target_span=25.0,
+                         color=(0.55, 0.50, 0.38)):
+    """Load a static PLY/OBJ base model, align Z-up, bottom at z=0.
+
+    The supplied PLY is converted from a Y-up glTF, so rotate X +90° here.
+    """
+    import open3d as o3d
+    import numpy as np
+
+    p = Path(str(asset_path))
+    if not p.is_absolute():
+        p = Path(__file__).resolve().parents[1] / p
+    mesh = o3d.io.read_triangle_mesh(str(p))
+    if mesh.is_empty():
+        raise ValueError(f"base asset is empty or unsupported: {p}")
+    mesh.remove_duplicated_vertices()
+    mesh.remove_degenerate_triangles()
+    R = mesh.get_rotation_matrix_from_xyz((np.pi / 2.0, 0.0, 0.0))
+    mesh.rotate(R, center=(0.0, 0.0, 0.0))
+    mesh.compute_vertex_normals()
+
+    bb = mesh.get_axis_aligned_bounding_box()
+    size = bb.max_bound - bb.min_bound
+    max_dim = float(max(size[0], size[1], size[2]))
+    if target_span and max_dim > 1e-9:
+        mesh.scale(float(target_span) / max_dim, center=(0.0, 0.0, 0.0))
+
+    bb = mesh.get_axis_aligned_bounding_box()
+    c = bb.get_center()
+    mesh.translate([-float(c[0]), -float(c[1]), -float(bb.min_bound[2])])
+    mesh.paint_uniform_color(tuple(float(v) for v in color[:3]))
+    mesh.compute_vertex_normals()
+    return mesh
+
+
+def create_drone_model_mesh(position=None, color=(1.0, 0.0, 0.0), drone_type=None,
+                            asset_path=None, asset_types=None, target_span=6.0,
+                            max_triangles=4000, defender_span=12.0):
+    """创建中心在原点的无人机模型（位置参数仅用于兼容，实际不平移）。
+
+    若提供了 `asset_path` 且当前 `drone_type` 在 `asset_types` 中，优先使用
+    Data/models 下的 GLB；失败则自动回退到原来的程序化模型。
+    """
+    import open3d as o3d
+    import numpy as np
+
+    if asset_path:
+        if isinstance(asset_types, str):
+            asset_types = [asset_types]
+        enabled = asset_types is None or drone_type in asset_types
+        if enabled:
+            try:
+                return load_drone_asset_mesh(
+                    asset_path, target_span=target_span,
+                    max_triangles=max_triangles, color=color,
+                )
+            except Exception as exc:
+                import logging
+                logging.getLogger(__name__).warning(
+                    "drone asset load failed (%s); fallback to procedural", exc)
+                pass
+
+    # Defensive types use a dedicated six-rotor silhouette instead of the
+    # offensive tricopter/quadcopter asset.
+    if drone_type in {"ScoutDrone", "InterceptorDrone"}:
+        return create_defender_model_mesh(color, target_span=defender_span)
 
     arm_length = 8.0
     arm_width = 0.4

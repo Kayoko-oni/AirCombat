@@ -151,8 +151,46 @@ visual:
   background_extent: 1000                             # S8b-1：归一化目标最长边（米）
   ground_z: 6.2                                      # S9b：city 地面高度
   ground_mode: model                                 # S9b：city 用模型地面（不再画灰板）
+  # 基地外观：军事帐篷（静态 PLY，避免 GLB 加载问题）
+  base_asset: Data/models/base/military_tent.ply
+  base_asset_span: 35.0
+  base_asset_yaw: 90.0
+  base_asset_color: [0.55, 0.50, 0.38]
+  # 基地正上方朝下的红色三角箭头
+  base_indicator: true
+  base_indicator_height: 30.0
+  base_indicator_radius: 4.5
+  base_indicator_length: 9.0
+  base_indicator_thickness: 3.0   # 三角棱柱沿 Y 轴的厚度
+  base_indicator_bob: true
+  base_indicator_bob_amplitude: 2.5   # 上下浮动幅度（米）
+  base_indicator_bob_period: 1.8      # 一个来回周期（秒），比原来稍快
   enable_trails: false
   enable_dashed_lines: false     # D3：原 main.py 硬编码 True，改为读配置
+  show_origin_axes: false        # 原点三色坐标轴；调试坐标系时改 true
+  # S10: 进攻方共用 quadcopter；防守方使用备选一 drone (2)
+  drone_asset: Data/models/drones/quadcopter.glb
+  drone_asset_types: [AttackDrone, TankDrone, AntiRadiationDrone]
+  drone_assets:
+    ScoutDrone: Data/models/drones/interceptor_quad.ply
+    InterceptorDrone: Data/models/drones/interceptor_quad.ply
+  drone_asset_span: 13.0         # 进攻方 GLB 总跨度（米）
+  defender_model_span: 10.0      # 防守方默认总跨度（米）
+  drone_asset_spans:             # 防守方按机型单独微调
+    ScoutDrone: 10.0
+    InterceptorDrone: 10.0
+  drone_asset_max_triangles: 6000
+  # 朝向：所有无人机按平面合速度方向偏航，限制角速度并做最短角平滑
+  drone_face_velocity: true
+  drone_turn_rate: 6.0            # 最大偏航角速度（rad/s）
+  drone_turn_smoothing: 8.0       # 平滑时间常数，越大转向越快
+  drone_turn_min_speed: 0.5       # 平面速度低于该值保持原朝向（m/s）
+  drone_yaw_offsets:              # 模型自身机头与 +X 的夹角（度）
+    AttackDrone: 90.0
+    TankDrone: 90.0
+    AntiRadiationDrone: 90.0
+    ScoutDrone: 0.0
+    InterceptorDrone: 0.0
   geometry_update_every: 4       # D1：轨迹/虚线每 N 帧重建一次
   minimal_mode: false            # D2：true 时只刷场景，不更新几何/HUD
 
@@ -175,7 +213,21 @@ radar:
   count: 2
   health: 200.0
   detect_radius: 700.0      # S6 才用
-  render: true              # S6b：红色四棱锥渲染
+  render: true              # 雷达外观渲染
+  asset: Data/models/radar/low_poly_radar_dish.ply
+  asset_span: 12.0          # 雷达碟最大跨度（米）
+  asset_yaw: 0.0
+  asset_color: [0.82, 0.16, 0.12]
+  # 雷达上方的绿色三角棱柱箭头（与基地箭头同款）
+  indicator: true
+  indicator_color: [0.15, 0.95, 0.30]
+  indicator_height: 16.0
+  indicator_radius: 2.5
+  indicator_length: 5.0
+  indicator_thickness: 1.6
+  indicator_bob: true
+  indicator_bob_amplitude: 1.2
+  indicator_bob_period: 1.8
   base_distance_min: 150.0
   base_distance_max: 450.0
   min_separation: 400.0

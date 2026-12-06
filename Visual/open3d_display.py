@@ -84,6 +84,10 @@ class Open3DDisplay:
             LOGGER.warning("[Visual] lighting setup failed: %s", exc)
 
         self.drone_geoms = {}          # 存活无人机几何体名称 -> True
+        self._drone_yaw = {}           # 无人机几何体当前朝向（弧度）
+        self._last_turn_tick = None    # 朝向平滑用的上一帧时间
+        self._base_indicator_info = None  # 基地指示箭头的基准位置/浮动参数
+        self._radar_indicator_info = {}   # 雷达绿色箭头的基准位置/浮动参数
         self.active_effects = {}       # 特效信息: key -> dict
         self._effect_handled = set()   # 已经创建过特效的无人机名称（避免重复创建）
 
@@ -403,16 +407,22 @@ class Open3DDisplay:
         self.scene_widget.scene.add_geometry("ground_plane", ground, material)
 
     def _add_static_objects(self, base_position):  #只在首次更新时添加静态物体（坐标轴、地面、基地模型、建筑）
-        # 坐标轴
-        coord_frame = self.o3d.geometry.TriangleMesh.create_coordinate_frame(size=60.0)
-        coord_frame.compute_vertex_normals()
-        self.scene_widget.scene.add_geometry("coord_frame", coord_frame, self.rendering.MaterialRecord())
+        # 原点坐标轴默认关闭；需要调试坐标系时在 config.yaml 打开 visual.show_origin_axes
+        _vis = (self._config or {}).get("visual") or {}
+        if bool(_vis.get("show_origin_axes", False)):
+            coord_frame = self.o3d.geometry.TriangleMesh.create_coordinate_frame(size=60.0)
+            coord_frame.compute_vertex_normals()
+            self.scene_widget.scene.add_geometry(
+                "coord_frame", coord_frame, self.rendering.MaterialRecord()
+            )
         # 地面
         self._add_ground_plane()
         # 水面（S8b-5，与地面同批）
         self._add_water_plane()
         # 基地模型
         self._add_base_model(base_position)
+        # 基地正上方的红色朝下三角箭头
+        self._add_base_indicator(base_position)
         #添加建筑物
         self._add_buildings()
         # 地形封底（S8b-6b，纯渲染）
@@ -423,15 +433,107 @@ class Open3DDisplay:
         self.static_objects_added = True
 
     def _add_base_model(self, base_position):
-        """在原点添加基地模型（灰色长方体+绿色球体）"""
-        # 使用我们之前定义的 create_guts_base_mesh 函数
-        from Visual.render_utils import create_guts_base_mesh
+        """优先加载 tent 基地资产；失败时回退原来的灰色基座模型。"""
+        from Visual.render_utils import create_guts_base_mesh, load_base_asset_mesh
 
-        base_mesh = create_guts_base_mesh(base_position)
+        _vis = (self._config or {}).get("visual") or {}
+        _asset = _vis.get("base_asset")
+        base_mesh = None
+        if _asset:
+            try:
+                base_mesh = load_base_asset_mesh(
+                    _asset,
+                    target_span=float(_vis.get("base_asset_span", 25.0) or 25.0),
+                    color=_vis.get("base_asset_color", (0.55, 0.50, 0.38)),
+                )
+                yaw = np.deg2rad(float(_vis.get("base_asset_yaw", 0.0) or 0.0))
+                if abs(yaw) > 1e-9:
+                    base_mesh.rotate(
+                        np.array([[np.cos(yaw), -np.sin(yaw), 0.0],
+                                  [np.sin(yaw),  np.cos(yaw), 0.0],
+                                  [0.0, 0.0, 1.0]]),
+                        center=(0.0, 0.0, 0.0),
+                    )
+                base_mesh.translate(base_position)
+            except Exception:
+                LOGGER.exception("base asset failed; using procedural base")
+                base_mesh = None
+        if base_mesh is None:
+            base_mesh = create_guts_base_mesh(base_position)
+
         material = self.rendering.MaterialRecord()
         material.shader = 'defaultLit'
         self.scene_widget.scene.add_geometry("base_model", base_mesh, material)
-        
+
+    def _make_indicator_prism(self, radius=4.5, length=9.0, thickness=3.0):
+        """朝下的三角棱柱，局部原点在尖头，底面在 z=length。"""
+        r = max(0.5, float(radius))
+        h = max(1.0, float(length))
+        d = max(0.2, float(thickness))
+        verts = [
+            [-r, -d / 2.0, h], [r, -d / 2.0, h], [0.0, -d / 2.0, 0.0],
+            [-r,  d / 2.0, h], [r,  d / 2.0, h], [0.0,  d / 2.0, 0.0],
+        ]
+        faces = [
+            [0, 2, 1], [3, 5, 4],
+            [0, 1, 4], [0, 4, 3],
+            [1, 2, 5], [1, 5, 4],
+            [2, 0, 3], [2, 3, 5],
+        ]
+        mesh = self.o3d.geometry.TriangleMesh()
+        mesh.vertices = self.o3d.utility.Vector3dVector(np.asarray(verts, dtype=np.float64))
+        mesh.triangles = self.o3d.utility.Vector3iVector(np.asarray(faces, dtype=np.int32))
+        mesh.compute_vertex_normals()
+        return mesh
+
+    def _add_base_indicator(self, base_position):
+        """在基地正上方画一个朝下的红色三角棱柱箭头。"""
+        _vis = (self._config or {}).get("visual") or {}
+        if not bool(_vis.get("base_indicator", True)):
+            return
+        gap = float(_vis.get("base_indicator_height", 30.0) or 30.0)
+        mesh = self._make_indicator_prism(
+            radius=_vis.get("base_indicator_radius", 4.5),
+            length=_vis.get("base_indicator_length", 9.0),
+            thickness=_vis.get("base_indicator_thickness", 3.0),
+        )
+        mesh.paint_uniform_color((1.0, 0.02, 0.02))
+        mesh.compute_vertex_normals()
+        material = self.rendering.MaterialRecord()
+        material.shader = 'defaultLit'
+        material.base_color = (1.0, 0.02, 0.02, 1.0)
+        self.scene_widget.scene.add_geometry("base_indicator", mesh, material)
+        self._base_indicator_info = {
+            "base": [float(base_position[0]), float(base_position[1]), float(base_position[2])],
+            "height": gap,
+            "bob": bool(_vis.get("base_indicator_bob", True)),
+            "amplitude": max(0.0, float(_vis.get("base_indicator_bob_amplitude", 2.5) or 2.5)),
+            "period": max(0.25, float(_vis.get("base_indicator_bob_period", 2.0) or 2.0)),
+        }
+        self._update_base_indicator()
+
+    def _update_base_indicator(self):
+        """让基地箭头围绕基准高度做上下浮动。"""
+        info = getattr(self, "_base_indicator_info", None)
+        if info is None:
+            return
+        offset = 0.0
+        if info["bob"]:
+            t = float(self._sim_elapsed)
+            offset = info["amplitude"] * float(np.sin(
+                2.0 * np.pi * t / info["period"]
+            ))
+        mat = np.eye(4, dtype=np.float64)
+        mat[:3, 3] = [
+            info["base"][0],
+            info["base"][1],
+            info["base"][2] + info["height"] + offset,
+        ]
+        try:
+            self.scene_widget.scene.set_geometry_transform("base_indicator", mat)
+        except Exception:
+            pass
+
 
     def set_radars(self, radars, render=True):
         """登记雷达；render=False 时只更新 HUD 计数，不建几何体。"""
@@ -466,22 +568,114 @@ class Open3DDisplay:
         if not radars or not getattr(self, "_radar_render_enabled", True):
             return
         try:
+            from Visual.render_utils import load_base_asset_mesh
+
+            _radar_cfg = (self._config or {}).get("radar") or {}
+            _asset = _radar_cfg.get("asset")
+            _span = float(_radar_cfg.get("asset_span", 12.0) or 12.0)
+            _yaw = np.deg2rad(float(_radar_cfg.get("asset_yaw", 0.0) or 0.0))
+            _color = tuple(_radar_cfg.get("asset_color", (0.82, 0.16, 0.12)))
+            _using_asset = bool(_asset)
             self._radar_by_name = {str(r.name): r for r in radars}
             self._radar_cone_names = {}
+            self._radar_indicator_info = {}
             for radar in radars:
-                cone = self._make_radar_mesh(size=float(getattr(radar, "size", 8.0)), height=24.0)
-                cone.translate([float(radar.position[0]), float(radar.position[1]),
-                                float(radar.position[2]) if len(radar.position) > 2 else 0.0])
-                cone.compute_vertex_normals()
+                mesh = None
+                if _using_asset:
+                    try:
+                        mesh = load_base_asset_mesh(_asset, target_span=_span, color=_color)
+                        if abs(_yaw) > 1e-9:
+                            mesh.rotate(
+                                np.array([[np.cos(_yaw), -np.sin(_yaw), 0.0],
+                                          [np.sin(_yaw),  np.cos(_yaw), 0.0],
+                                          [0.0, 0.0, 1.0]]),
+                                center=(0.0, 0.0, 0.0),
+                            )
+                        mesh.translate([
+                            float(radar.position[0]),
+                            float(radar.position[1]),
+                            float(radar.position[2]) if len(radar.position) > 2 else 0.0,
+                        ])
+                    except Exception:
+                        LOGGER.exception("radar dish asset failed; using cone fallback")
+                        mesh = None
+                if mesh is None:
+                    mesh = self._make_radar_mesh(
+                        size=float(getattr(radar, "size", 8.0)), height=24.0
+                    )
+                    mesh.translate([
+                        float(radar.position[0]),
+                        float(radar.position[1]),
+                        float(radar.position[2]) if len(radar.position) > 2 else 0.0,
+                    ])
+                    mesh_color = (0.95, 0.10, 0.10)
+                else:
+                    mesh_color = _color
+                mesh.compute_vertex_normals()
                 material = self.rendering.MaterialRecord()
                 material.shader = "defaultLit"
-                material.base_color = (0.95, 0.10, 0.10, 1.0)
+                material.base_color = tuple(mesh_color[:3]) + (1.0,)
                 gname = f"radar_cone_{radar.name}"
-                self.scene_widget.scene.add_geometry(gname, cone, material)
+                self.scene_widget.scene.add_geometry(gname, mesh, material)
                 self._radar_cone_names[str(radar.name)] = gname
-            print(f"[Radar] 显示 {len(radars)} 座地面雷达（红色四棱锥）")
+
+                if bool(_radar_cfg.get("indicator", True)):
+                    arrow = self._make_indicator_prism(
+                        radius=_radar_cfg.get("indicator_radius", 2.5),
+                        length=_radar_cfg.get("indicator_length", 5.0),
+                        thickness=_radar_cfg.get("indicator_thickness", 1.6),
+                    )
+                    arrow_color = tuple(_radar_cfg.get(
+                        "indicator_color", (0.15, 0.95, 0.30)
+                    ))
+                    arrow.paint_uniform_color(arrow_color)
+                    arrow.compute_vertex_normals()
+                    arrow_material = self.rendering.MaterialRecord()
+                    arrow_material.shader = "defaultLit"
+                    arrow_material.base_color = tuple(arrow_color[:3]) + (1.0,)
+                    aname = f"radar_arrow_{radar.name}"
+                    self.scene_widget.scene.add_geometry(aname, arrow, arrow_material)
+                    self._radar_indicator_info[str(radar.name)] = {
+                        "base": [float(radar.position[0]), float(radar.position[1]),
+                                 float(radar.position[2]) if len(radar.position) > 2 else 0.0],
+                        "height": float(_radar_cfg.get("indicator_height", 16.0) or 16.0),
+                        "bob": bool(_radar_cfg.get("indicator_bob", True)),
+                        "amplitude": max(0.0, float(_radar_cfg.get(
+                            "indicator_bob_amplitude", 1.2) or 1.2)),
+                        "period": max(0.25, float(_radar_cfg.get(
+                            "indicator_bob_period", 1.8) or 1.8)),
+                        "phase": (len(self._radar_indicator_info) * 0.9),
+                    }
+            _label = "雷达碟" if _using_asset else "红色四棱锥"
+            self._update_radar_indicators()
+            print(f"[Radar] 显示 {len(radars)} 座地面雷达（{_label}）")
         except Exception as exc:
             print(f"[Radar] 雷达渲染失败（不影响仿真）: {exc}")
+
+    def _update_radar_indicators(self):
+        """让每座雷达上方的绿色三角棱柱上下浮动。"""
+        info_map = getattr(self, "_radar_indicator_info", None)
+        if not info_map:
+            return
+        t = float(self._sim_elapsed)
+        for rname, info in list(info_map.items()):
+            offset = 0.0
+            if info["bob"]:
+                offset = info["amplitude"] * float(np.sin(
+                    2.0 * np.pi * (t + info.get("phase", 0.0)) / info["period"]
+                ))
+            mat = np.eye(4, dtype=np.float64)
+            mat[:3, 3] = [
+                info["base"][0],
+                info["base"][1],
+                info["base"][2] + info["height"] + offset,
+            ]
+            try:
+                self.scene_widget.scene.set_geometry_transform(
+                    f"radar_arrow_{rname}", mat
+                )
+            except Exception:
+                pass
 
     def _sync_radar_geoms(self):
         """S9b-3：雷达被摧毁后移除对应锥体（HUD 计数不动）。"""
@@ -495,6 +689,11 @@ class Open3DDisplay:
                     self.scene_widget.scene.remove_geometry(gname)
                 except Exception:
                     pass
+                try:
+                    self.scene_widget.scene.remove_geometry(f"radar_arrow_{rname}")
+                except Exception:
+                    pass
+                getattr(self, "_radar_indicator_info", {}).pop(rname, None)
                 names.pop(rname, None)
 
     def _add_water_plane(self):
@@ -881,6 +1080,8 @@ class Open3DDisplay:
         if not self.static_objects_added:
             self._add_static_objects(base_position)
         self._sync_radar_geoms()   # S9b-3：被摧毁的雷达锥体移除
+        self._update_base_indicator()
+        self._update_radar_indicators()
 
         self._frame_counter += 1
         if self.minimal_mode:      # D2：只刷场景，不更新任何几何/HUD
@@ -899,6 +1100,35 @@ class Open3DDisplay:
         offensive = [d for d in drones if d.drone_type in self.offensive_types and not d.destroyed]
         defensive = [d for d in drones if d.drone_type not in self.offensive_types and not d.destroyed]
 
+        # S10: optional GLB drone model (per-type opt-in)
+        _vis_cfg = (self._config or {}).get("visual") or {}
+        _drone_assets = _vis_cfg.get("drone_assets") or {}
+        if not isinstance(_drone_assets, dict):
+            _drone_assets = {}
+        _drone_asset = _vis_cfg.get("drone_asset")
+        _drone_types = _vis_cfg.get("drone_asset_types")
+        _drone_span = float(_vis_cfg.get("drone_asset_span", 6.0) or 6.0)
+        _defender_span = float(_vis_cfg.get("defender_model_span", 12.0) or 12.0)
+        _drone_spans = _vis_cfg.get("drone_asset_spans") or {}
+        if not isinstance(_drone_spans, dict):
+            _drone_spans = {}
+        _drone_max_triangles = int(_vis_cfg.get("drone_asset_max_triangles", 4000) or 4000)
+        _face_velocity = bool(_vis_cfg.get("drone_face_velocity", True))
+        _turn_rate = max(0.1, float(_vis_cfg.get("drone_turn_rate", 6.0) or 6.0))
+        _turn_smoothing = max(0.1, float(_vis_cfg.get("drone_turn_smoothing", 8.0) or 8.0))
+        _turn_min_speed = max(0.0, float(_vis_cfg.get("drone_turn_min_speed", 0.5) or 0.5))
+        _yaw_offsets = _vis_cfg.get("drone_yaw_offsets") or {}
+        if not isinstance(_yaw_offsets, dict):
+            _yaw_offsets = {}
+
+        import time as _time
+        _now_turn = _time.perf_counter()
+        if self._last_turn_tick is None:
+            _turn_dt = 1.0 / 30.0
+        else:
+            _turn_dt = min(0.25, max(1e-4, _now_turn - self._last_turn_tick))
+        self._last_turn_tick = _now_turn
+
         # 记录当前存活无人机的名称，用于清理无人机几何体
         current_drone_names = set()
 
@@ -910,6 +1140,7 @@ class Open3DDisplay:
                 if name in self.drone_geoms:
                     self.scene_widget.scene.remove_geometry(name)
                     del self.drone_geoms[name]
+                self._drone_yaw.pop(name, None)
                 continue
 
             # 存活无人机
@@ -919,12 +1150,56 @@ class Open3DDisplay:
 
             # 无人机模型（矩阵移动）
             if name not in self.drone_geoms:
-                mesh = create_drone_model_mesh(color=color)  # 中心在原点
+                _type_asset = _drone_assets.get(drone.drone_type)
+                _is_defender = drone.drone_type in {"ScoutDrone", "InterceptorDrone"}
+                _type_span = float(_drone_spans.get(
+                    drone.drone_type,
+                    _defender_span if _is_defender else _drone_span,
+                ))
+                try:
+                    mesh = create_drone_model_mesh(
+                        color=color,
+                        drone_type=drone.drone_type,
+                        asset_path=_type_asset or _drone_asset,
+                        asset_types=None if _type_asset else _drone_types,
+                        target_span=_type_span,
+                        max_triangles=_drone_max_triangles,
+                        defender_span=_defender_span,
+                    )  # 中心在原点；无资产时回退程序化模型
+                except Exception:
+                    LOGGER.exception("drone visual model failed; using procedural fallback")
+                    mesh = create_drone_model_mesh(color=color)
                 material = self.rendering.MaterialRecord()
                 material.base_color = color + (1.0,)
                 self.scene_widget.scene.add_geometry(name, mesh, material)
                 self.drone_geoms[name] = True
+            yaw = self._drone_yaw.get(name, 0.0)
+            if _face_velocity:
+                try:
+                    vx = float(drone.velocity[0])
+                    vy = float(drone.velocity[1])
+                except Exception:
+                    vx = vy = 0.0
+                speed_xy = float(np.hypot(vx, vy))
+                if speed_xy >= _turn_min_speed:
+                    target_yaw = float(np.arctan2(vy, vx))
+                    target_yaw += np.deg2rad(float(_yaw_offsets.get(drone.drone_type, 0.0)))
+                    if name not in self._drone_yaw:
+                        yaw = target_yaw
+                    else:
+                        # shortest-angle interpolation, with both a smoothing
+                        # time constant and a hard angular-rate limit
+                        diff = (target_yaw - yaw + np.pi) % (2.0 * np.pi) - np.pi
+                        blend = 1.0 - np.exp(-_turn_smoothing * _turn_dt)
+                        max_step = _turn_rate * _turn_dt
+                        step = max(-max_step, min(max_step, diff * blend))
+                        yaw = yaw + step
+                    self._drone_yaw[name] = yaw
             mat = np.eye(4, dtype=np.float64)
+            c, s = np.cos(yaw), np.sin(yaw)
+            mat[:3, :3] = np.array([[c, -s, 0.0],
+                                    [s,  c, 0.0],
+                                    [0.0, 0.0, 1.0]], dtype=np.float64)
             mat[:3, 3] = drone.position[:3]
             self.scene_widget.scene.set_geometry_transform(name, mat)
 
@@ -980,6 +1255,7 @@ class Open3DDisplay:
             if geom_name not in current_drone_names:
                 self.scene_widget.scene.remove_geometry(geom_name)
                 del self.drone_geoms[geom_name]
+                self._drone_yaw.pop(geom_name, None)
 
         # ===== 3. 处理持久化的坠毁/爆炸特效 =====
         import time
