@@ -192,6 +192,17 @@ def _load_legacy(asset: str, z_offset: float, min_h: float, extent: float) -> Ba
                       grid=_grid_from_mesh(mesh, min_h))
 
 
+def _transform_render_mesh(mesh, transform):
+    """Keep imported split normals and UV seams after the uniform scene scale."""
+    mesh.transform(transform)
+    # Open3D applies the linear scale to normal vectors too. Restore unit
+    # lengths before uploading the individual GLB parts to the lit shader.
+    if mesh.has_vertex_normals():
+        mesh.normalize_normals()
+    else:
+        mesh.compute_vertex_normals()
+
+
 def _load_model(asset: str, z_offset: float, min_h: float, extent: float,
                 build_surface: bool = False) -> Background:
     model = o3d.io.read_triangle_model(asset)
@@ -203,7 +214,7 @@ def _load_model(asset: str, z_offset: float, min_h: float, extent: float,
     merged, T = normalize_mesh(merged, target_extent=extent, z_offset=z_offset, return_transform=True)
     # 让 add_model 的每个子网格与体素化使用同一变换
     for item in model.meshes:
-        item.mesh.transform(T)
+        _transform_render_mesh(item.mesh, T)
     has_ground, ground_z, ratio = _detect_model_ground(merged)
     LOGGER.warning("[Ground] model_ground=%s ground_z=%.2f area_ratio=%.2f",
                    has_ground, ground_z, ratio)

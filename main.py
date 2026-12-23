@@ -184,11 +184,16 @@ def _missing_scene_keys(overlay: dict) -> list:
     return [".".join(p) for p in required if _get_path(overlay, p) is None]
 
 
-def load_config(path: Path) -> dict:
+def load_config(path: Path, *, scene: str | None = None) -> dict:
     """加载 YAML 配置；若设置 AIRCOMBAT_SCENE，则校验并叠加 scenes/<name>.yaml。"""
     with path.open("r", encoding="utf-8") as handle:
         config = yaml.safe_load(handle) or {}
-    scene = os.environ.get("AIRCOMBAT_SCENE", "").strip()
+    # Explicit selection always starts with clean base settings, even when
+    # a different startup scene is set in the environment.
+    if scene is None:
+        scene = os.environ.get("AIRCOMBAT_SCENE", "").strip()
+    if scene == "city" and not (path.parent / "scenes" / "city.yaml").exists():
+        scene = ""
     if scene:
         overlay_path = path.parent / "scenes" / f"{scene}.yaml"
         if not overlay_path.exists():
@@ -1173,7 +1178,7 @@ def _build_assignment_config(config: dict):
 # ======================================================================
 # 无人机数量峰值统计
 # ======================================================================
-_DRONE_COUNT_PEAK = {
+_EMPTY_PEAK = {
     "max_total": 0,            # 单帧最大总架数（存活+坠毁中）
     "max_alive_total": 0,      # 单帧最大存活总架数
     "time_max_total": 0.0,     # 达到 max_total 时的仿真时间
@@ -1184,6 +1189,9 @@ _DRONE_COUNT_PEAK = {
     "defensive_max": 0,        # max_alive_total 时防守方存活数
     "total_frames": 0,         # 总帧数
 }
+
+
+_DRONE_COUNT_PEAK = _EMPTY_PEAK.copy()
 
 
 def _update_drone_count_peak(drones: list, sim_elapsed: float) -> None:
@@ -1272,8 +1280,62 @@ def _format_breakdown(breakdown: dict) -> str:
     return ", ".join(parts)
 
 
+def _prepare_map(name):
+    """Load CPU assets before replacing the active round. Never touch the renderer here."""
+    from utils.background_loader import load_background
+    root = Path(__file__).resolve().parent
+    config = load_config(root / "config.yaml", scene=name)
+    asset = root / config["visual"]["background_asset"]
+    if not asset.is_file():
+        raise FileNotFoundError(asset)
+    background = load_background(config)
+    if background.grid is None or abs(float(background.mesh.get_min_bound()[2])) > .5:
+        raise ValueError("Invalid map geometry")
+    return config, background
+
+
+def _poll_map_change(display):
+    """Keep the current view responsive while loading. Failed loads leave it intact."""
+    from concurrent.futures import ThreadPoolExecutor
+    name = display.requested_map
+    try:
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            future = worker.submit(_prepare_map, name)
+            while not future.done():
+                if not display.app.run_one_tick():
+                    display.is_open = False
+                    return None
+                display.process_commands()
+                if not display.is_open:
+                    return None
+                time.sleep(.016)
+            return future.result()
+    except Exception:
+        LOGGER.exception("Unable to switch map to %s", name)
+        display.map_failed()
+        return None
+
+
 def run_simulation(config: dict):
-    """运行仿真主循环"""
+    """Run successive GUI rounds in one Open3D window. Headless runs return once."""
+    display = None
+    while True:
+        result, switch = _run_round(config, display)
+        if switch is None:
+            return result
+        display, config, background = switch
+        try:
+            display.replace_map(config, background)
+        except Exception:
+            display.close_window()
+            raise
+
+
+def _run_round(config, display):
+    from algorithms.auction_assign import _LAST_TARGET_BY_DEFENDER
+    _LAST_TARGET_BY_DEFENDER.clear()
+    _DRONE_COUNT_PEAK.update(_EMPTY_PEAK)
+    switch = None
     _reset_drone_name_seq()
     _reset_assignment_throttle()
     _reset_cbs_throttle()
@@ -1302,10 +1364,9 @@ def run_simulation(config: dict):
     base_manager = BaseManager(config)
     #创建基地管理器实例, 从配置中读取基地的相关参数
     # 雷达传感器已移除，仿真不再执行探测扫描
-    display = None
     _vis_cfg = config.get("visual", {}) or {}
     enable_trails = bool(_vis_cfg.get("enable_trails", sim_cfg.get("enable_trails", False)))
-    if Open3DDisplay is not None:
+    if display is None and Open3DDisplay is not None:
         try:
             _dashed = bool((config.get("visual", {}) or {}).get("enable_dashed_lines", True))
             display = Open3DDisplay(map_size=(config["map"]["width"], config["map"]["height"]),
@@ -1316,6 +1377,8 @@ def run_simulation(config: dict):
             display._init_map_data()
         except Exception:
             LOGGER.exception("Open3D initialization failed; running headless")
+            if display is not None:
+                display.close_window()
             display = None
 
     # S6.9a：headless 也建同一份 MapGrid，保证与 GUI 用同一套几何
@@ -1400,6 +1463,10 @@ def run_simulation(config: dict):
             _r.position[2] = float(base_position[2])
     if display is not None and hasattr(display, "set_radars"): display.set_radars(get_radars(), render=bool((config.get("radar") or {}).get("render", True)))
 
+    if display is not None and getattr(display, "paused", False):
+        # Paused map switches still need one draw to show the new base and terrain.
+        display.update(drones, [], base_manager.get_health(), base_position)
+
     #将帧率fps的值设置为配置中simulation-fps的值
     #frame_time 为一帧所持续的时间
     #start_time 仿真开始的时间, 设置为从time.time()中获取的系统绝对时间
@@ -1414,6 +1481,16 @@ def run_simulation(config: dict):
     frame_start = time.perf_counter()
     try:
         while (total_frames is None or frame_idx < total_frames) and not base_manager.is_destroyed():
+            if display is not None and not getattr(display, "is_open", True):
+                break
+            if display is not None and getattr(display, "requested_map", None):
+                prepared = _poll_map_change(display)
+                if not display.is_open:
+                    break
+                if prepared is not None:
+                    switch = (display, *prepared)
+                    break
+                frame_start = time.perf_counter()
             # S7c：暂停时帧号/sim_elapsed 不前进，只跑 GUI 事件循环
             if display is not None and getattr(display, "paused", False):
                 if not display.app.run_one_tick():
@@ -1421,6 +1498,8 @@ def run_simulation(config: dict):
                     break
                 if hasattr(display, "process_commands"):
                     display.process_commands()   # 暂停时命令仍可执行（S7d）
+                    if not display.is_open:
+                        break
                 time.sleep(frame_time)
                 continue
             frame_idx += 1
@@ -1559,7 +1638,7 @@ def run_simulation(config: dict):
                     try:
                         display.close_window()
                     except Exception:
-                        pass
+                        LOGGER.exception("Open3D shutdown failed")
                     display = None
                     time.sleep(frame_time)
                     continue
@@ -1567,6 +1646,25 @@ def run_simulation(config: dict):
             if display is not None and elapsed < frame_time:
                 time.sleep(frame_time - elapsed)   # GUI 保 30 fps；headless 全速
             frame_start = time.perf_counter()
+
+        # A completed GUI round stays available for inspection and map selection.
+        # Command-line evaluation and non-interactive displays still return directly.
+        if (switch is None and display is not None and display.is_open
+                and hasattr(display, "round_finished")):
+            display.round_finished()
+            while display.is_open:
+                if display.requested_map:
+                    prepared = _poll_map_change(display)
+                    if prepared is not None:
+                        switch = (display, *prepared)
+                        break
+                    if not display.is_open:
+                        break
+                if not display.app.run_one_tick():
+                    display.is_open = False
+                    break
+                display.process_commands()
+                time.sleep(.033)
     finally:
         if traffic is not None:
             LOGGER.info("[Navigation] plans=%d deferred_frames=%d stops=%d",
@@ -1575,16 +1673,11 @@ def run_simulation(config: dict):
                     _AVOID_STATS["blocked"], _AVOID_STATS["detour"], _AVOID_STATS["climb"])
         _print_drone_count_report()
         sys.stdout.flush()
-        if display is not None and hasattr(display, "window"):
-            # 仅真实 GUI（有 window）走硬退出；诊断桩/headless 正常 return
-            try:
-                if getattr(display, "is_open", False):
-                    display.close_window()
-            except Exception:
-                pass
+        if switch is None and display is not None and hasattr(display, "window"):
+            display.close_window()
             sys.stdout.flush()
-            os._exit(0)   # GUI：绕过 Filament teardown（D-021/S7e）
-            #如果上面的try中发生错误, 则直接执行finally中的代码, 使仿真出错时可以正常退出程序
+            if os.name != "nt":
+                os._exit(0)   # Linux: avoid Filament teardown (D-021/S7e)
 
     return {
         "base_health": float(base_manager.health),
@@ -1597,7 +1690,7 @@ def run_simulation(config: dict):
         "radars": [{"name": r.name, "health": float(r.health),
                     "destroyed": bool(r.destroyed), "hits": int(r.hit_count)}
                    for r in get_radars()],
-    }
+    }, switch
 
 
 if __name__ == "__main__":

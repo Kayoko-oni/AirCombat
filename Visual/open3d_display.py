@@ -8,13 +8,11 @@ import yaml
 import os
 import subprocess
 from pathlib import Path
-from utils.obj_voxelizer import voxelize_obj
 from utils.map_grid import MapGrid
 
-from utils.map_loader import generate_buildings
 from drones.base_drone import BaseDrone
+from Visual.cockpit import Cockpit
 from Visual.render_utils import (
-    create_drone_mesh,
     create_path_line,
     create_drone_model_mesh,
     create_guts_base_mesh,
@@ -24,6 +22,26 @@ from Visual.render_utils import (
 
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _release_filament(app, o3d):
+    """Release the Windows 0.20.0 wheel's engine before DLL teardown."""
+    if os.name != "nt" or o3d.__version__ != "0.20.0":
+        return
+    # quit() queues native windows for destruction. Drain them on the GUI
+    # thread before releasing the engine, while the Vulkan device is alive.
+    app.run_one_tick()
+    # The Python GUI binding doesn't expose EngineInstance::DestroyInstance().
+    # Use only the known static void(void) export from this Open3D installation.
+    try:
+        dll = ctypes.CDLL(str(Path(o3d.__file__).resolve().with_name("Open3D.dll")))
+        destroy = getattr(dll, "?DestroyInstance@EngineInstance@rendering@visualization@open3d@@SAXXZ")
+    except (OSError, AttributeError) as exc:
+        LOGGER.warning("Open3D native shutdown unavailable: %s", exc)
+        return
+    destroy.argtypes = []
+    destroy.restype = None
+    destroy()
 
 
 def _load_visual_config() -> dict:
@@ -63,7 +81,7 @@ class Open3DDisplay:
         self.o3d = o3d
         self.gui = gui
         self.rendering = rendering
-        try:   # S7f：HUD 绝对定位导致顶层子控件多，这条 WARNING 无害，静音到 Error 级
+        try:
             self.o3d.utility.set_verbosity_level(self.o3d.utility.VerbosityLevel.Error)
         except Exception:
             pass
@@ -75,23 +93,16 @@ class Open3DDisplay:
                 ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AirCombat")
         except Exception:
             pass
-        self.window = self.app.create_window("AirCombat", 1024, 768)
+        width, height = 1540, 1020
+        if os.name == "nt":
+            metrics = ctypes.windll.user32.GetSystemMetrics
+            width, height = min(width, int(metrics(0)*.94)), min(height, int(metrics(1)*.87))
+        self.window = self.app.create_window("AirCombat", width, height)
         self.scene_widget = self.gui.SceneWidget()
         self.scene_widget.scene = self.rendering.Open3DScene(self.window.renderer)
         self.scene = self.scene_widget.scene   # S8a：别名，光照/阴影/天空从这里设置
         self.window.add_child(self.scene_widget)
-        try:   # S8a：柔和阴影 + 暖色太阳 + 天空底色（不改几何）
-            sun_dir = np.array([-0.35, -0.5, -0.8], dtype=np.float32)
-            sun_color = np.array([1.0, 0.96, 0.90], dtype=np.float32)
-            bg_color = np.array([0.62, 0.72, 0.86, 1.0], dtype=np.float32)
-            self.scene.set_lighting(self.scene.SOFT_SHADOWS, sun_dir)
-            self.scene.scene.enable_sun_light(True)
-            # 注意：本机 Open3D 的签名是 (direction, color, intensity)
-            self.scene.scene.set_sun_light(sun_dir, sun_color, 60000.0)
-            self.scene.set_background(bg_color)
-            self.scene.show_skybox(False)
-        except Exception as exc:
-            LOGGER.warning("[Visual] lighting setup failed: %s", exc)
+        self._apply_map_lighting()
 
         self.drone_geoms = {}          # 存活无人机几何体名称 -> True
         self._drone_yaw = {}           # 无人机几何体当前朝向（弧度）
@@ -104,84 +115,15 @@ class Open3DDisplay:
         self._explosion_frames = None
         self._explosion_texture = None
 
-        # ── 美化 HUD：多标签堆叠面板（纯 ASCII，无 Unicode 方框）──
-        # 颜色常量
-        self._hud_bg   = self.gui.Color(0.03, 0.03, 0.08, 0.80)  # 深色面板背景
-        self._hud_white   = self.gui.Color(0.95, 0.95, 0.97, 1.0)  # 主文字
-        self._hud_dim     = self.gui.Color(0.50, 0.50, 0.55, 1.0)  # 弱化文字
-        self._hud_green   = self.gui.Color(0.15, 0.90, 0.25, 1.0)  # 血量高
-        self._hud_orange  = self.gui.Color(1.00, 0.65, 0.10, 1.0)  # 血量中 / EW 警告
-        self._hud_red     = self.gui.Color(0.95, 0.20, 0.20, 1.0)  # 血量低 / 危险
-        self._hud_purple  = self.gui.Color(0.65, 0.20, 0.85, 1.0)  # Attack
-        self._hud_yellow  = self.gui.Color(1.00, 0.85, 0.10, 1.0)  # Tank
-        self._hud_blue    = self.gui.Color(0.15, 0.60, 1.00, 1.0)  # EW
-        self._hud_darkred = self.gui.Color(0.90, 0.10, 0.25, 1.0)  # ARD
-        self._hud_emerald = self.gui.Color(0.15, 0.80, 0.20, 1.0)  # Scout
-        self._hud_cyan    = self.gui.Color(0.15, 0.80, 0.95, 1.0)  # Interceptor
-        self._hud_brown   = self.gui.Color(1.00, 0.40, 0.10, 1.0)
-
-        # HUD 布局常量
-        self._hud_x = 16
-        self._hud_y0 = 12
-        self._hud_w = 440
-        self._hud_row_h = 22
-        self._hud_gap = 10
-
-        # 所有 HUD 标签行
-        self._hud_labels = {}
-        self._hud_rows = {
-            "title":    0,
-            "offense":  2,
-            "defense":  3,
-            "status":   5,
-            "radar":    6,
-            "hp":       7,
-            "legend_off": 9,
-            "legend_def": 10,
-            "controls": 12,
-        }
-        for key in self._hud_rows:
-            lbl = self.gui.Label("")
-            lbl.background_color = self._hud_bg
-            self.window.add_child(lbl)
-            self._hud_labels[key] = lbl
-
-        # S7c：底部命令栏（TextEdit + Run + 反馈行）
+        self.paused = False
+        self.current_map = "city"
+        self._round_over = False
+        self.requested_map = None
         self._cmd_queue = []
-        self._cmd_buffer = ""
-        self._cmd_edit = None
-        self._cmd_run = None
-        self._cmd_paste = None
-        self._cmd_feedback = None
-        self._cmd_buttons = []
         self._last_drones = []
-        try:
-            self._cmd_edit = self.gui.TextEdit()
-            self._cmd_edit.placeholder_text = "cmd: help"
-            self._cmd_edit.set_on_value_changed(self._on_cmd_value_changed)
-            self.window.add_child(self._cmd_edit)
-
-            self._cmd_run = self.gui.Button("Run")
-            self._cmd_run.set_on_clicked(self._submit_cmd)
-            self.window.add_child(self._cmd_run)
-
-            self._cmd_paste = self.gui.Button("Paste")
-            self._cmd_paste.set_on_clicked(self._paste_into_edit)
-            self.window.add_child(self._cmd_paste)
-
-            self._cmd_feedback = self.gui.Label("cmd: help")
-            self.window.add_child(self._cmd_feedback)
-
-            # S7d：快捷按钮行（点击即入队，走同一套 _execute_cmd）
-            for _label, _cmd in (("Paths", "paths"), ("Trails", "trails"),
-                                 ("Pause", "pause"), ("Resume", "resume"),
-                                 ("Stats", "stats"), ("Quit", "quit")):
-                _btn = self.gui.Button(_label)
-                _btn.set_on_clicked(lambda c=_cmd: self._cmd_queue.append(c))
-                self.window.add_child(_btn)
-                self._cmd_buttons.append(_btn)
-        except Exception as exc:
-            print(f"[Cmd] command bar unavailable: {exc}")
+        self._last_health = 0.
+        self._ui = Cockpit(self)
+        self._cmd_edit = self._ui.editor
 
         # FPS 追踪
         self._fps_frame_count = 0
@@ -189,11 +131,7 @@ class Open3DDisplay:
         self._fps_current = 0.0
         self._sim_elapsed = 0.0
 
-        # Set scene widget to fill the window
-        self.scene_widget.frame = self.gui.Rect(0, 0, self.window.content_rect.width, self.window.content_rect.height)
-
         self.is_open = True
-        self.paused = False
 
         self.show_paths = False   # True=显示避障路径, False=不显示
         self.static_objects_added = False      # 静态物体是否已添加
@@ -219,13 +157,6 @@ class Open3DDisplay:
             "ScoutDrone": (0.2, 0.8, 0.2),
             "InterceptorDrone": (0.2, 0.8, 0.95),
         }
-        self.drone_color_names = {
-            "AttackDrone": "purple",
-            "TankDrone": "yellow",
-            "AntiRadiationDrone": "deep-red",
-            "ScoutDrone": "green",
-            "InterceptorDrone": "cyan",
-        }
 
         # Set up camera
         bounds = self.o3d.geometry.AxisAlignedBoundingBox(
@@ -235,64 +166,54 @@ class Open3DDisplay:
         center = np.array([0.0, 0.0, 0.0], dtype=np.float32)
         self.scene_widget.setup_camera(45.0, bounds, center)
         self.scene_widget.set_view_controls(self.gui.SceneWidget.Controls.ROTATE_CAMERA)
+        self._reset_camera()
+
+    def _apply_map_lighting(self):
+        """Use the same soft sunlight and sky fill on startup, restart and map changes."""
+        try:
+            sun_dir = np.array([-0.35, -0.5, -0.8], dtype=np.float32)
+            sun_color = np.array([1.0, 0.96, 0.90], dtype=np.float32)
+            bg_color = np.array([0.165, 0.21, 0.265, 1.0], dtype=np.float32)
+            self.scene.set_lighting(self.scene.SOFT_SHADOWS, sun_dir)
+            self.scene.scene.enable_sun_light(True)
+            self.scene.scene.set_sun_light(sun_dir, sun_color, 65000.0)
+            # Set the environment *after* the shadow preset, which changes it.
+            self.scene.scene.enable_indirect_light(True)
+            self.scene.scene.set_indirect_light_intensity(52000.0)
+            self.scene.set_background(bg_color)
+            self.scene.show_skybox(False)
+        except Exception as exc:
+            LOGGER.warning("[Visual] lighting setup failed: %s", exc)
 
     def _mouse_callback(self, event):
+        if not self.is_open:
+            return self.gui.SceneWidget.EventCallbackResult.IGNORED
+        if self._ui.hover:
+            self._ui.hover = None
+            self._ui.render()
+        if event.type in (self.gui.MouseEvent.Type.DRAG, self.gui.MouseEvent.Type.WHEEL):
+            self._camera_mode = None
         if event.type == self.gui.MouseEvent.Type.BUTTON_DOWN:
             try:
                 self.window.set_focus_widget(self.scene_widget)   # S7b-E：按键优先进窗口
             except Exception:
                 pass
         if event.type == self.gui.MouseEvent.Type.BUTTON_DOWN and event.is_button_down(self.gui.MouseButton.RIGHT):
-            bounds = self.o3d.geometry.AxisAlignedBoundingBox(
-                np.array([-1000, -1000, -100], dtype=np.float64),
-                np.array([1000, 1000, 100], dtype=np.float64),
-            )
-            center = np.array([0.0, 0.0, 0.0], dtype=np.float32)
-            self.scene_widget.setup_camera(45.0, bounds, center)
+            self._reset_camera()
             return self.gui.SceneWidget.EventCallbackResult.CONSUMED
         return self.gui.SceneWidget.EventCallbackResult.IGNORED
 
-    def _key_callback(self, event):
-        """键盘快捷键：R=重置视角 P=暂停 T=切换路径显示"""
-        if event.type == self.gui.KeyEvent.Type.DOWN:
-            if getattr(event, "is_repeat", False):   # 按住不放时不重复切换（S7b-E）
-                return self.gui.SceneWidget.EventCallbackResult.CONSUMED
-            key = event.key
-            if key == 256:   # Esc：把焦点还给 3D 场景
-                try:
-                    self.window.set_focus_widget(self.scene_widget)
-                except Exception:
-                    pass
-                return self.gui.SceneWidget.EventCallbackResult.CONSUMED
-            if key == ord('R') or key == ord('r'):
-                bounds = self.o3d.geometry.AxisAlignedBoundingBox(
-                    np.array([-1000, -1000, -100], dtype=np.float64),
-                    np.array([1000, 1000, 100], dtype=np.float64),
-                )
-                center = np.array([0.0, 0.0, 0.0], dtype=np.float32)
-                self.scene_widget.setup_camera(45.0, bounds, center)
-                return self.gui.SceneWidget.EventCallbackResult.CONSUMED
-            elif key == ord('P') or key == ord('p'):
-                self.paused = not self.paused
-                print(f"[HUD] Paused: {self.paused}")
-                return self.gui.SceneWidget.EventCallbackResult.CONSUMED
-            elif key == ord('T') or key == ord('t'):
-                self._toggle_paths()
-                return self.gui.SceneWidget.EventCallbackResult.CONSUMED
-        return self.gui.SceneWidget.EventCallbackResult.IGNORED
+    def _feedback(self, text):
+        self._ui.feedback = text
+        self._ui.render()
 
-    def _paste_into_edit(self) -> None:
-        """按钮粘贴：读剪贴板 → 清洗 → 写入输入框 → 立即提交执行（S7f）。"""
+    def _paste_into_edit(self):
         text = (self._read_clipboard() or "").replace("\n", " ").replace("\r", " ").strip()
-        if not text:
-            if self._cmd_feedback is not None:
-                self._cmd_feedback.text = "clipboard unavailable"
-            return
-        if self._cmd_edit is not None:
+        if text:
             self._cmd_edit.text_value = text
-        self._submit_cmd()          # 粘贴即执行，不用再按回车
-        if self._cmd_feedback is not None:
-            self._cmd_feedback.text = f"> {text[:80]}"
+            self.window.set_focus_widget(self._cmd_edit)
+        else:
+            self._feedback("Clipboard unavailable")
 
     def _read_clipboard(self) -> str:
         """跨平台读剪贴板；全部失败返回 ""（每命令 2s 超时，异常吞掉）。"""
@@ -316,37 +237,28 @@ class Open3DDisplay:
         except Exception:
             return ""
 
-    def _on_window_key(self, event) -> bool:
-        """窗口级键盘：Enter 提交、Ctrl+V 粘贴；其余不拦截。"""
-        try:
-            if event.type != self.gui.KeyEvent.Type.DOWN:
-                return False
-            key = getattr(event, "key", 0)
-            ctrl = False
-            try:
-                ctrl = bool(self.window.get_key_modifiers() & self.gui.KeyModifier.CTRL)
-            except Exception:
-                ctrl = False
-            if key in (13, 10):                       # Enter
-                if (self._cmd_buffer or "").strip():
-                    self._submit_cmd()
+    def _on_window_key(self, event):
+        """Handle shortcuts once, outside the native command editor."""
+        if not self.is_open or event.type != self.gui.KeyEvent.Type.DOWN:
+            return False
+        keys = self.gui.KeyName
+        if self._ui.console:
+            if event.key == keys.ESCAPE:
+                self._ui.activate("console")
                 return True
-            if ctrl and key in (ord('V'), ord('v')):
-                text = self._read_clipboard()
-                if not text:
-                    if self._cmd_feedback is not None:
-                        self._cmd_feedback.text = "clipboard unavailable"
-                    return True
-                text = text.replace("\n", " ").replace("\r", " ").strip()
-                if self._cmd_edit is not None:
-                    self._cmd_edit.text_value = text
-                if self._cmd_feedback is not None:
-                    self._cmd_feedback.text = f"pasted: {text[:60]}"
-                return True
-        except Exception as exc:
-            if self._cmd_feedback is not None:
-                self._cmd_feedback.text = f"key error: {exc}"
-        return False
+            return False
+        if getattr(event, "is_repeat", False):
+            return False
+        if event.key in (keys.P, keys.SPACE):
+            if not self._round_over and not self.requested_map:
+                self._cmd_queue.append("resume" if self.paused else "pause")
+        elif event.key == keys.R:
+            self._reset_camera()
+        elif event.key == keys.T:
+            self._cmd_queue.append("paths")
+        else:
+            return False
+        return True
 
     def open_window(self):
         try:   # S8b-4j：只环绕、不滚转（保持上方向）
@@ -355,14 +267,23 @@ class Open3DDisplay:
         except Exception as exc:
             print(f"[Visual] camera controls not applied: {exc}")
         self.scene_widget.set_on_mouse(self._mouse_callback)
-        self.scene_widget.set_on_key(self._key_callback)
         self.window.set_on_key(self._on_window_key)
         self.window.set_on_layout(self._on_layout)
+        self.window.set_on_close(self._on_close)
         # Set the native icon before the taskbar button is created; doing it
         # after show() leaves the taskbar button on Python's default icon.
         self._apply_window_icon()
         self.window.show(True)
         self._apply_window_icon()
+
+    def _on_close(self):
+        # Drop the Python handles before the window destroys its renderer.
+        # The native widget remains owned by the window until this callback returns.
+        self.is_open = False
+        self.scene = None
+        self.scene_widget = None
+        self._cmd_edit = self._ui = None
+        return True
 
     def _apply_window_icon(self):
         """Set the native Win32 title-bar/taskbar icon (Open3D has no API)."""
@@ -499,7 +420,7 @@ class Open3DDisplay:
 
     def _add_base_model(self, base_position):
         """优先加载 tent 基地资产；失败时回退原来的灰色基座模型。"""
-        from Visual.render_utils import create_guts_base_mesh, load_base_asset_mesh
+        from Visual.render_utils import load_base_asset_mesh
 
         _vis = (self._config or {}).get("visual") or {}
         _asset = _vis.get("base_asset")
@@ -567,7 +488,7 @@ class Open3DDisplay:
         material = self.rendering.MaterialRecord()
         material.shader = 'defaultLit'
         material.base_color = (1.0, 0.02, 0.02, 1.0)
-        self.scene_widget.scene.add_geometry("base_indicator", mesh, material)
+        self._add_moving_geometry("base_indicator", mesh, material)
         self._base_indicator_info = {
             "base": [float(base_position[0]), float(base_position[1]), float(base_position[2])],
             "height": gap,
@@ -754,7 +675,7 @@ class Open3DDisplay:
                     arrow_material.shader = "defaultLit"
                     arrow_material.base_color = tuple(arrow_color[:3]) + (1.0,)
                     aname = f"radar_arrow_{radar.name}"
-                    self.scene_widget.scene.add_geometry(aname, arrow, arrow_material)
+                    self._add_moving_geometry(aname, arrow, arrow_material)
                     self._radar_indicator_info[str(radar.name)] = {
                         "base": [float(radar.position[0]), float(radar.position[1]),
                                  float(radar.position[2]) if len(radar.position) > 2 else 0.0],
@@ -927,6 +848,67 @@ class Open3DDisplay:
     def set_config(self, config) -> None:
         """由 main 注入合并后的配置（含 AIRCOMBAT_SCENE 覆盖），S8b-4d。"""
         self._config = config
+        self.current_map = (config.get("scene") or {}).get("name", "city")
+        if hasattr(self, "_ui"):
+            self._ui.feedback = ""
+            self._ui.next_update = 0.
+        self._reset_camera()
+        self._refresh_map_controls()
+
+    def _refresh_map_controls(self, error=False):
+        self._ui.failed = error
+        self._ui.render()
+
+    def _request_map(self, name, restart=False):
+        if self.requested_map or (name == self.current_map and not restart):
+            return
+        self.requested_map = name
+        self._refresh_map_controls()
+        self.window.post_redraw()
+
+    def round_finished(self):
+        self._round_over = True
+        self._ui.sample(self._last_drones, self._last_health, True)
+        self._refresh_map_controls()
+        self.window.post_redraw()
+
+    def map_failed(self):
+        self.requested_map = None
+        self._refresh_map_controls(error=True)
+        self.window.post_redraw()
+
+    def replace_map(self, config, background):
+        """Called between rounds on the UI thread. Keep camera widget and user toggles."""
+        self.scene.clear_geometry()
+        self._apply_map_lighting()
+        self.drone_geoms.clear()
+        self._drone_yaw.clear()
+        self._last_turn_tick = None
+        self.dynamic_geometries.clear()
+        self.active_effects.clear()
+        self._effect_handled.clear()
+        self._base_indicator_info = None
+        self._pending_radars = []
+        self._radar_indicator_info.clear()
+        self._radar_by_name = {}
+        self._radar_cone_names = {}
+        self._last_drones = []
+        self._frame_counter = self._fps_frame_count = 0
+        self._fps_accum_time = self._fps_current = self._sim_elapsed = 0.
+        if hasattr(self, "_last_fps_tick"):
+            del self._last_fps_tick
+        self.background = background
+        self.city_mesh, self.map_grid = background.mesh, background.grid
+        self.map_size = (config["map"]["width"], config["map"]["height"])
+        self.buildings = None
+        self.map_initialized = self.map_data_initialized = True
+        self.static_objects_added = False
+        self.requested_map = None
+        if self._round_over:
+            self.paused = False
+        self._round_over = False
+        self.set_config(config)
+        self.window.post_redraw()
 
     def _init_map_data(self):
         if self.map_data_initialized:
@@ -959,56 +941,26 @@ class Open3DDisplay:
         self.map_data_initialized = True
 
     def _on_layout(self, layout_context):
-        r = self.window.content_rect
-        self.scene_widget.frame = self.gui.Rect(0, 0, r.width, r.height)
-        bar_w = int(r.width * 0.42)
-        if getattr(self, "_cmd_edit", None) is not None:
-            self._cmd_edit.frame = self.gui.Rect(r.x + 16, r.y + r.height - 40, bar_w, 28)
-        if getattr(self, "_cmd_run", None) is not None:
-            self._cmd_run.frame = self.gui.Rect(r.x + 24 + bar_w, r.y + r.height - 40, 64, 28)
-        if getattr(self, "_cmd_paste", None) is not None:
-            self._cmd_paste.frame = self.gui.Rect(r.x + 92 + bar_w, r.y + r.height - 40, 64, 28)
-        if getattr(self, "_cmd_buttons", None):
-            _bx = r.x + 16
-            for _btn in self._cmd_buttons:
-                _btn.frame = self.gui.Rect(_bx, r.y + r.height - 76, 80, 28)
-                _bx += 86
-        if getattr(self, "_cmd_feedback", None) is not None:
-            self._cmd_feedback.frame = self.gui.Rect(r.x + 16, r.y + r.height - 104, r.width - 32, 24)
+        if self.is_open and self._ui.resize() and self._camera_mode:
+            self._reset_camera(overhead=self._camera_mode == "top")
         return self.gui.Widget.EventCallbackResult.HANDLED
 
     def process_commands(self) -> None:
         """消费命令队列（update 帧边界 / pause 分支共用）。"""
         while self._cmd_queue:
             self._execute_cmd(self._cmd_queue.pop(0))
-        try:
-            self.window.post_redraw()      # S7d：暂停时也能看到反馈/按钮状态
-        except Exception:
-            pass
+            if not self.is_open:
+                return
+        if self.is_open:
+            self.window.post_redraw()
 
-    def _on_cmd_value_changed(self, text: str) -> None:
-        """TextEdit 完成编辑（回车）即提交；普通输入不入队。"""
-        self._cmd_buffer = text
-        if text.strip():
-            self._submit_cmd()
+    def _on_cmd_value_changed(self, text: str):
+        if self.is_open and text.strip():
+            self._cmd_queue.append(text.strip())
+            self._cmd_edit.text_value = ""
 
-    def _submit_cmd(self) -> None:
-        """优先读输入框当前文本；空文本直接返回（幂等，配合 ENTER 不会双提交）。"""
-        raw = ""
-        try:
-            if self._cmd_edit is not None:
-                raw = self._cmd_edit.text_value or ""
-        except Exception:
-            pass
-        cmd = raw.strip() or (self._cmd_buffer or "").strip()
-        self._cmd_buffer = ""
-        try:
-            if self._cmd_edit is not None:
-                self._cmd_edit.text_value = ""
-        except Exception:
-            pass
-        if cmd:
-            self._cmd_queue.append(cmd)
+    def _submit_cmd(self):
+        self._on_cmd_value_changed(self._cmd_edit.text_value or "")
 
     def _execute_cmd(self, cmd: str) -> None:
         """在帧边界执行一条命令；未知/异常只回显，不抛。"""
@@ -1027,44 +979,62 @@ class Open3DDisplay:
             elif head == "dashed":
                 self.enable_dashed_lines = (not self.enable_dashed_lines) if arg is None else (arg == "on")
                 msg = f"dashed {'on' if self.enable_dashed_lines else 'off'}"
+            elif head in ("pause", "resume") and self._round_over:
+                msg = "Round over. Restart or select a map."
             elif head == "pause":
                 self.paused = True
+                self._ui.sample(self._last_drones, self._last_health, True)
+                self._refresh_map_controls()
                 msg = "paused (time frozen)"
             elif head == "resume":
                 self.paused = False
+                if hasattr(self, "_last_fps_tick"):
+                    del self._last_fps_tick
+                self._refresh_map_controls()
                 msg = "running"
             elif head == "reset":
                 self._reset_camera()
                 msg = "camera reset"
             elif head == "stats":
-                paths = sum(1 for d in self._last_drones if getattr(d, "_cbs_path", None))
+                active = [d for d in self._last_drones if not d.destroyed]
+                paths = sum(1 for d in active if getattr(d, "_cbs_path", None))
                 msg = (f"FPS={self._fps_current:.1f} frame={self._frame_counter} "
-                       f"drones={len(self._last_drones)} paths={paths} paused={self.paused}")
+                       f"drones={len(active)} paths={paths} paused={self.paused}")
                 print(f"[Stats] {msg}")
             elif head == "quit":
                 self.paused = False
                 self.is_open = False
-                self.window.close()
                 return
             else:
                 msg = f"unknown: {head}"
         except Exception as exc:      # 任何命令异常都只回显
             msg = f"error: {exc}"
-        if self._cmd_feedback is not None:
-            self._cmd_feedback.text = msg
+        if head in ("paths", "trails", "dashed") and (self.paused or self._round_over):
+            self._rebuild_lines(self._last_drones)
+        self._feedback(msg)
 
-    def _reset_camera(self) -> None:
-        bounds = self.o3d.geometry.AxisAlignedBoundingBox(
-            np.array([-1000, -1000, -100], dtype=np.float64),
-            np.array([1000, 1000, 100], dtype=np.float64),
-        )
-        center = np.array([0.0, 0.0, 0.0], dtype=np.float32)
-        self.scene_widget.setup_camera(45.0, bounds, center)
-
-    def _toggle_paths(self) -> None:
-        """按钮/快捷键共用的路径开关（S7b-E：焦点不可靠时用按钮）。"""
-        self.show_paths = not self.show_paths
-        print(f"[HUD] Show paths: {self.show_paths}")
+    def _reset_camera(self, overhead=False):
+        self._camera_mode = "top" if overhead else "default"
+        # Keep the water plane and long axis of the ruined district in view.
+        visual = (self._config or {}).get("visual", {})
+        extent = float(visual.get("background_extent", max(self.map_size)))
+        if visual.get("water"):
+            extent = max(extent, float(visual.get("water_extent", extent)))
+        axis, up = (.32, -.99, 1.33), (0., 0., 1.)
+        center = np.array([12., -42., 20.], np.float32)
+        aspect = 1.35
+        if overhead:
+            center[:2] = 0.
+            axis, up, aspect = (0., 0., 1.52), (0., 1., 0.), 1.
+            extent = max(extent, max(self.map_size))
+        elif self.current_map == "ruined":
+            axis = (.87, -.46, .91)
+            center[:2] = (15., -12.)
+        frame = self.scene_widget.frame
+        if frame.width:
+            extent *= max(1., .9 * aspect * frame.height / frame.width)
+        eye = center + extent * np.asarray(axis, np.float32)
+        self.scene_widget.look_at(center, eye, np.asarray(up, np.float32))
 
     def _color_for_type(self, drone_type: str):
         return self.drone_color_map.get(drone_type, (0.7, 0.7, 0.7))
@@ -1072,100 +1042,10 @@ class Open3DDisplay:
     def _drone_color(self, drone: BaseDrone):
         return self._color_for_type(drone.drone_type)
 
-    def _label_text(self, drone: BaseDrone, nearest_dist: float):
-        return f"{drone.name} ({drone.drone_type})\nD={nearest_dist:.1f}"
-
-    def _nearest_enemy_distance(self, drone: BaseDrone, others: List[BaseDrone]) -> float:
-        best = float("inf")
-        for other in others:
-            if other is drone or not other.is_alive():
-                continue
-            dist = sum((p - q) ** 2 for p, q in zip(drone.position, other.position)) ** 0.5
-            if dist < best:
-                best = dist
-        return best if best != float("inf") else 0.0
-
-    # ── 美化版 HUD：多标签行，纯 ASCII ──
-
-    @staticmethod
-    def _bar_ascii(pct: float, width: int = 16) -> str:
-        """ASCII 进度条：使用 # 和 - 字符，例如 [############----]"""
-        pct = max(0.0, min(100.0, pct))
-        filled = max(0, min(width, int(round(pct / 100.0 * width))))
-        return "[" + "#" * filled + "-" * (width - filled) + "]"
-
-    def _refresh_hud(self, drones: list, base_health: float) -> None:
-        """每帧刷新所有 HUD 行标签的文本与颜色。"""
-        active = [d for d in drones if not d.destroyed]
-        tc = {t: sum(1 for d in active if d.drone_type == t) for t in self.drone_color_map}
-
-        # FPS + 时间
-        fps_str = f"{self._fps_current:5.1f}"
-        mins = int(self._sim_elapsed // 60)
-        secs = int(self._sim_elapsed % 60)
-        time_str = f"{mins:02d}:{secs:02d}"
-
-        # ── 设置每行文字与颜色 ──
-        labels = self._hud_labels
-
-        # 标题行
-        labels["title"].text = "===  AIR  COMBAT  SIMULATION  ==="
-        labels["title"].text_color = self._hud_white
-
-        # 进攻方行
-        off_parts = f"Attack: {tc['AttackDrone']}    Tank: {tc['TankDrone']}    ARD: {tc['AntiRadiationDrone']}"
-        labels["offense"].text = off_parts
-        labels["offense"].text_color = self._hud_orange
-
-        # 防守方行
-        def_parts = f"Scout: {tc['ScoutDrone']}    Inter: {tc['InterceptorDrone']}"
-        labels["defense"].text = def_parts
-        labels["defense"].text_color = self._hud_cyan
-
-        # 状态行
-        status_text = f"Offense: {sum(tc[t] for t in ['AttackDrone','TankDrone','AntiRadiationDrone'])}    Defense: {sum(tc[t] for t in ['ScoutDrone','InterceptorDrone'])}"
-        labels["status"].text = status_text
-        labels["status"].text_color = self._hud_dim
-
-        # 雷达行（render=false 也显示）
-        _radars = getattr(self, "_pending_radars", []) or []
-        _alive = sum(1 for r in _radars if getattr(r, "is_alive", lambda: False)())
-        labels["radar"].text = f"Radar: {_alive}/{len(_radars)}"
-        labels["radar"].text_color = self._hud_red if _alive == 0 else self._hud_brown
-
-        # 血量条行
-        bar = self._bar_ascii(base_health)
-        hp_text = f"Base HP  {bar}  {base_health:5.1f}%"
-        labels["hp"].text = hp_text
-        if base_health > 60:
-            labels["hp"].text_color = self._hud_green
-        elif base_health > 30:
-            labels["hp"].text_color = self._hud_orange
-        else:
-            labels["hp"].text_color = self._hud_red
-
-        # 图例行（已移除 EW/AEW 机型）
-        labels["legend_off"].text = "* Attack = purple    Tank = yellow    ARD = red"
-        labels["legend_off"].text_color = self._hud_dim
-        labels["legend_def"].text = "+ Scout = green    Inter = cyan"
-        labels["legend_def"].text_color = self._hud_dim
-
-        # 控制行
-        ctrl_text = f"FPS: {fps_str}    Time: {time_str}    [R] Reset    [P] Pause    [T] Paths"
-        labels["controls"].text = ctrl_text
-        labels["controls"].text_color = self._hud_dim
-
-        # ── 更新每行的 frame 位置 ──
-        row_h = self._hud_row_h
-        w = self._hud_w
-        x = self._hud_x
-        for key, row_idx in self._hud_rows.items():
-            y = self._hud_y0 + row_idx * (row_h + self._hud_gap)
-            self._hud_labels[key].frame = self.gui.Rect(x, y, w, row_h)
-
-    # 保留旧名兼容
-    def _status_text(self, drones, base_health):
-        return " "  # 不再使用单一大标签
+    def _add_moving_geometry(self, name, geometry, material):
+        """Keep moving objects and overlays out of the terrain shadow map."""
+        self.scene.add_geometry(name, geometry, material)
+        self.scene.scene.geometry_shadows(name, False, False)
 
     def _safe_add_dynamic_geometry(self, name: str, geometry, material) -> bool:
         """Add dynamic geometry defensively to avoid GUI crashes from invalid shapes."""
@@ -1176,12 +1056,60 @@ class Open3DDisplay:
         if self.scene_widget.scene.has_geometry(name):
             return False
         try:
-            self.scene_widget.scene.add_geometry(name, geometry, material)
+            self._add_moving_geometry(name, geometry, material)
             self.dynamic_geometries.add(name)
             return True
         except Exception as exc:
             print(f"[WARN] Skip geometry {name}: {exc}")
             return False
+
+    def _rebuild_lines(self, drones):
+        for name in self.dynamic_geometries:
+            self.scene.remove_geometry(name)
+        self.dynamic_geometries.clear()
+        for drone in drones:
+            if drone.destroyed:
+                continue
+            # 轨迹线（D1：每 geometry_update_every 帧重建一次）
+            if self.enable_trails and len(drone.trail) > 1:
+                trail_name = f"trail_{drone.name}"
+                trail_color = self._color_for_type(drone.drone_type)
+                path = create_path_line(drone.trail, color=trail_color)
+                if path is not None:
+                    material_trail = self.rendering.MaterialRecord()
+                    material_trail.shader = 'unlitLine'
+                    material_trail.base_color = trail_color + (1.0,)
+                    self._safe_add_dynamic_geometry(trail_name, path, material_trail)
+
+            # 虚线连线（仅防守方；D1 同上）
+            if self.enable_dashed_lines and drone.drone_type not in self.offensive_types:
+                target = getattr(drone, "_assigned_target", None)
+                if target is not None and hasattr(target, "position") and target.is_alive():
+                    dash = create_dashed_line(drone.position, target.position, color=(.20, .86, 1.0))
+                    if dash is not None:
+                        material_assign = self.rendering.MaterialRecord()
+                        material_assign.shader = 'unlitLine'
+                        material_assign.base_color = (.20, .86, 1., 1.)
+                        self._safe_add_dynamic_geometry(f"assign_{drone.name}", dash, material_assign)
+
+        # S7a：CBS 规划路径（T 键开关；只在 rebuild 帧画）
+        if self.show_paths:
+            for d in drones:
+                if d.destroyed or d.drone_type in self.offensive_types:
+                    continue
+                path = getattr(d, "_cbs_path", None)
+                if not path or len(path) < 2:
+                    continue
+                if len(path) > 80:
+                    step = max(1, (len(path) + 79) // 80)   # 抽稀到 <=80 点
+                    path = [*path[:-1:step], path[-1]]
+                line = create_path_line(path, color=(1.0, 0.85, 0.2))
+                if line is not None:
+                    mat = self.rendering.MaterialRecord()
+                    mat.shader = "unlitLine"
+                    mat.base_color = (1.0, 0.85, 0.2, 1.0)
+                    mat.line_width = 1.0
+                    self._safe_add_dynamic_geometry(f"cbspath_{d.name}", line, mat)
 
     def update(self, drones: List[BaseDrone], detections, base_health: float, base_position):
         if not self.is_open:
@@ -1191,8 +1119,9 @@ class Open3DDisplay:
 
         # S7c/S7d：帧边界统一消费命令（pause 时由 main 直接调 process_commands）
         self._last_drones = list(drones)
+        self._last_health = base_health
         self.process_commands()
-        if not self.is_open:      # quit 命令已关窗
+        if not self.is_open:      # quit 请求在主循环结束时统一关窗
             return
 
         if not self.map_initialized:
@@ -1207,18 +1136,6 @@ class Open3DDisplay:
         if self.minimal_mode:      # D2：只刷场景，不更新任何几何/HUD
             return
         rebuild = (self._frame_counter % self.geometry_update_every) == 0
-
-        # 清理每帧重建的动态几何体（轨迹、虚线等）——D1：只在重建帧清理，避免闪烁
-        if rebuild:
-            for name in list(self.dynamic_geometries):
-                try:
-                    self.scene_widget.scene.remove_geometry(name)
-                except Exception:
-                    pass
-            self.dynamic_geometries.clear()
-
-        offensive = [d for d in drones if d.drone_type in self.offensive_types and not d.destroyed]
-        defensive = [d for d in drones if d.drone_type not in self.offensive_types and not d.destroyed]
 
         # S10: optional GLB drone model (per-type opt-in)
         _vis_cfg = (self._config or {}).get("visual") or {}
@@ -1291,7 +1208,7 @@ class Open3DDisplay:
                     mesh = create_drone_model_mesh(color=color)
                 material = self.rendering.MaterialRecord()
                 material.base_color = color + (1.0,)
-                self.scene_widget.scene.add_geometry(name, mesh, material)
+                self._add_moving_geometry(name, mesh, material)
                 self.drone_geoms[name] = True
             yaw = self._drone_yaw.get(name, 0.0)
             if _face_velocity:
@@ -1323,52 +1240,8 @@ class Open3DDisplay:
             mat[:3, 3] = drone.position[:3]
             self.scene_widget.scene.set_geometry_transform(name, mat)
 
-            # 轨迹线（D1：每 geometry_update_every 帧重建一次）
-            if rebuild and self.enable_trails and len(drone.trail) > 1:
-                trail_name = f"trail_{drone.name}"
-                # 先移除旧的几何体（忽略异常）
-                try:
-                    self.scene_widget.scene.remove_geometry(trail_name)
-                except Exception:
-                    pass
-                trail_color = self._color_for_type(drone.drone_type)
-                path = create_path_line(drone.trail, color=trail_color)
-                if path is not None:
-                    material_trail = self.rendering.MaterialRecord()
-                    material_trail.shader = 'unlitLine'
-                    material_trail.base_color = trail_color + (1.0,)
-                    self._safe_add_dynamic_geometry(trail_name, path, material_trail)
-
-            # 虚线连线（仅防守方；D1 同上）
-            if rebuild and self.enable_dashed_lines and drone in defensive:
-                target = getattr(drone, "_assigned_target", None)
-                if target is not None and hasattr(target, "position") and target.is_alive():
-                    dash = create_dashed_line(drone.position, target.position, color=(1.0, 0.8, 0.0))
-                    if dash is not None:
-                        material_assign = self.rendering.MaterialRecord()
-                        material_assign.shader = 'unlitLine'
-                        material_assign.base_color = (1.0, 0.8, 0.0, 1.0)
-                        self._safe_add_dynamic_geometry(f"assign_{drone.name}", dash, material_assign)
-
-            # 可选：计算最近敌人距离（用于 HUD）
-            enemies = defensive if drone in offensive else offensive
-            self._nearest_enemy_distance(drone, enemies)
-
-        # S7a：CBS 规划路径（T 键开关；只在 rebuild 帧画）
-        if rebuild and self.show_paths:
-            for d in defensive:
-                path = getattr(d, "_cbs_path", None)
-                if not path or len(path) < 2:
-                    continue
-                if len(path) > 80:
-                    step = max(1, (len(path) + 79) // 80)   # 抽稀到 <=80 点
-                    path = path[::step]
-                line = create_path_line(path, color=(1.0, 0.85, 0.2))
-                if line is not None:
-                    mat = self.rendering.MaterialRecord()
-                    mat.shader = "unlitLine"
-                    mat.base_color = (1.0, 0.85, 0.2, 1.0)
-                    self._safe_add_dynamic_geometry(f"cbspath_{d.name}", line, mat)
+        if rebuild:
+            self._rebuild_lines(drones)
 
         # ===== 2. 清理不再存活的无人机几何体 =====
         for geom_name in list(self.drone_geoms.keys()):
@@ -1416,7 +1289,7 @@ class Open3DDisplay:
             for fi, frame_mesh in enumerate(frames):
                 key = f"{effect_key}_f{fi}"
                 mesh_copy = copy.deepcopy(frame_mesh)
-                self.scene_widget.scene.add_geometry(key, mesh_copy, material)
+                self._add_moving_geometry(key, mesh_copy, material)
                 keys.append(key)
             info = {
                 "type": "explosion_frames",
@@ -1472,27 +1345,25 @@ class Open3DDisplay:
                 self._fps_frame_count = 0
                 self._fps_accum_time = 0.0
 
-        if self._fps_current > 0:
-            self._sim_elapsed += 1.0 / self._fps_current
-        else:
-            self._sim_elapsed += 0.016
-        self._refresh_hud(drones, base_health)
+        # Use the same fixed-step clock as the simulation. A long pause or
+        # model load must not inflate elapsed time on the first resumed frame.
+        if not self.paused:
+            self._sim_elapsed += 1. / float((self._config or {}).get("simulation", {}).get("fps", 30))
+        self._ui.sample(drones, base_health, force=self._frame_counter == 1 or self.paused)
 
         self.scene_widget.force_redraw()
         self.window.post_redraw()
 
     def close_window(self):
-        if not self.is_open:
+        """Finish the single GUI session, even if the OS already closed the window."""
+        if self.window is None:
             return
-        try:
-            self.window.close()
-        finally:
-            self.is_open = False
-        try:
-            # Ensure the GUI thread shuts down before interpreter finalizes.
-            self.app.quit()
-        except Exception:
-            pass
+        # quit() removes windows without invoking their close callbacks.
+        if self.scene_widget is not None:
+            self._on_close()
+        self.window = None
+        self.app.quit()
+        _release_filament(self.app, self.o3d)
 
     @staticmethod
     def _dashed_line_points(start, end, dash_length=8.0, gap_length=6.0):

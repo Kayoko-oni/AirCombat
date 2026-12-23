@@ -12,7 +12,11 @@ AIRCOMBAT_SCENE=coast  ./run_gui.sh  # 海岸展示
 ```
 
 - 场景资产（`Data/maps/*.glb`，约 222 MB）已随仓库提交；三个模型的许可与来源见 `SETUP.md`。
-- 命令栏：`help / paths / pause / resume / stats / quit`；`R` 重置、`P` 暂停、`T` 路径。
+- **顶部导航**可切换城市、废墟和海岸。切换或重开会开始新一局，保留暂停与图层开关。结束后可以继续查看现场。
+- **右侧空域态势**按北向上显示存活机群。红三角代表进攻方，蓝点代表防守方，白菱形标记基地，青色方框标记在线雷达。右下角按钮可收起侧栏。
+- **底部工具栏**可单独切换规划路径、飞行轨迹和目标连线。暂停时也能切换。俯视用于检查路线，复位恢复当前地图的默认视角。
+- **快捷键**包括空格或 `P` 暂停和继续、`R` 复位、`T` 切换 CBS 路径。中文输入法占用字母键时可使用空格和工具栏。
+- **控制台**支持 `help`、`paths`、`trails`、`dashed`、`pause`、`resume`、`reset`、`stats` 和 `quit`。粘贴后按回车或点击执行。按 `Esc` 收起控制台并恢复快捷键。
 - headless 评估：`$PY tools/eval_baseline.py --seeds 1000-1019 --repeats 3 --seconds 40 --out out.json`
 - 当前基线：**v6 = 651.10 ± 40.04**（`aircombat_notes/guide/baseline_v6.json`）。
 - 环境/依赖/用法见 `SETUP.md`；详细改动与已知问题见 `aircombat_notes/FINAL_REPORT.md`。
@@ -65,7 +69,9 @@ AirCombat/
  
 │
 ├── Visual/                      # 可视化模块
-│   ├── open3d_display.py        # Open3D GUI封装和界面管理
+│   ├── open3d_display.py        # 三维场景和仿真显示
+│   ├── cockpit.py               # 窗口事件、布局和面板更新
+│   ├── tactical_ui.py           # 态势数据、控件绘制和命中区域
 │   └── render_utils.py          # 渲染辅助工具（网格生成等）
 │
 ├── algorithms/                  # 算法模块（预留）
@@ -96,7 +102,7 @@ AirCombat/
 ### 2. 安装依赖
 
 ```bash
-pip install open3d pyyaml
+pip install open3d pyyaml "Pillow>=9.2"
 #或
 pip install -r requirements.txt
 ```
@@ -426,10 +432,9 @@ update_chase_strategy(drones, target_point, assignment_cfg=None, map_grid=None)
 
 | 类型 | 颜色/样式 | 对应属性 |
 |------|----------|----------|
-| 进攻方避障路径 | 绿色 | `drone._avoid_path` |
-| 防守方 CBS 路径 | 紫色 | `drone._cbs_path` |
-| 防守方→目标连线 | 黄色虚线 | `create_dashed_line()` |
-| 历史轨迹 | 红色 | 原有轨迹线 |
+| 防守方 CBS 路径 | 金色实线 | `drone._cbs_path` |
+| 防守方→目标连线 | 青色虚线 | `create_dashed_line()` |
+| 历史轨迹 | 各机型图例色 | `drone.trail` |
 
 **虚线工具**：
 

@@ -1,9 +1,11 @@
 # scenes/
 
-场景覆盖目录：`config.yaml` 的**增量补丁**（只写要改的键），由环境变量选择：
+场景覆盖目录：`config.yaml` 的**增量补丁**（只写要改的键），可通过窗口顶部的城市、废墟、海岸 切换。切换时重新读取基础配置，城市默认使用 `config.yaml`。也可以用环境变量指定启动场景。
 
 ```bash
-AIRCOMBAT_SCENE=city python main.py          # 叠加 scenes/city.yaml（若存在）
+python main.py                              # 城市
+AIRCOMBAT_SCENE=ruined python main.py        # 废墟
+AIRCOMBAT_SCENE=coast python main.py         # 海岸
 ```
 
 - 文件不存在会直接抛 `FileNotFoundError`（不静默回退）。

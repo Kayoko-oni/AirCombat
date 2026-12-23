@@ -1,0 +1,465 @@
+"""AirCombat instrument panel. Drawing and layout don't require an Open3D context."""
+
+from collections import Counter
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont
+
+
+BG, PANEL, RULE = "#101A26", "#14212F", "#2B3A49"
+TEXT, SOFT, DIM = "#F0F6FC", "#BDCBDA", "#90A5B9"
+ACCENT, ACTIVE, HOVER = "#5CE1CF", "#193C40", "#26394C"
+RED, BLUE, AMBER = "#FF9079", "#68C9FF", "#FFC779"
+MAPS = {"city": ("城市", "City"), "ruined": ("废墟", "Ruins"), "coast": ("海岸", "Coast")}
+TYPES = (
+    ("AttackDrone", "攻击机", "Attack", "#C58AFF"),
+    ("TankDrone", "重型机", "Tank", "#FAD058"),
+    ("AntiRadiationDrone", "反辐射机", "Anti-radiation", "#FF6582"),
+    ("ScoutDrone", "侦察机", "Scout", "#5EDC83"),
+    ("InterceptorDrone", "拦截机", "Interceptor", "#51D5FF"),
+)
+
+
+def _font_paths():
+    # On systems without a CJK font use English labels, never missing glyphs.
+    for regular, bold in [
+        ("C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/msyhbd.ttc"),
+        ("/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/PingFang.ttc"),
+        (
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        ),
+    ]:
+        if Path(regular).is_file():
+            return regular, bold if Path(bold).is_file() else regular, True
+    return "DejaVuSans.ttf", "DejaVuSans-Bold.ttf", False
+
+
+REGULAR, BOLD, CHINESE = _font_paths()
+NUMBERS = "C:/Windows/Fonts/consolab.ttf" if Path("C:/Windows/Fonts/consolab.ttf").exists() else BOLD
+
+
+def tr(zh, en):
+    return zh if CHINESE else en
+
+
+@lru_cache(maxsize=72)
+def _font(face, size):
+    return ImageFont.truetype(face, size)
+
+
+@dataclass(frozen=True)
+class Layout:
+    scale: float
+    top: tuple
+    side: tuple
+    bottom: tuple
+    scene: tuple
+
+
+def layout(width, height, dpi, sidebar=True, console=False):
+    """Use logical units, returning disjoint pixel rectangles for the native widgets."""
+    w, h = max(1, width), max(1, height)
+    scale = min(max(1.0, dpi), w / 600, h / 440)
+    top = round(64 * scale)
+    bottom = round((150 if console else 60) * scale)
+    side = round(min(268, w / scale * 0.31) * scale) if sidebar else 0
+    middle = h - top - bottom
+    return Layout(
+        scale,
+        (0, 0, w, top),
+        (w - side, top, side, middle),
+        (0, h - bottom, w, bottom),
+        (0, top, w - side, middle),
+    )
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    counts: tuple = (0,) * 5
+    hp: float = 1.0
+    radars: tuple = ()
+    radar_count: int = 0
+    contacts: tuple = ()
+    base: tuple = (0, 0)
+    reach: int = 650
+    fps: int = 0
+    plans: int = 0
+
+    @classmethod
+    def read(cls, drones, base_health, radars, config, fps):
+        alive = [d for d in drones if not d.destroyed]
+        counts = Counter(d.drone_type for d in alive)
+        base = config.get("base", {})
+        pos = base.get("position", (0, 0))
+        hp = base_health / max(1.0, float(base.get("health", 100)))
+        span = config.get("simulation", {}).get("spawn_band", ())
+        reach = max(650, int(max(span or [0])) + 40)
+        contacts = tuple((round(d.position[0]), round(d.position[1]), d.drone_type) for d in alive)
+        sites = tuple(tuple(r.position[:2]) for r in radars if r.is_alive())
+        return cls(
+            tuple(counts[t[0]] for t in TYPES),
+            max(0.0, min(1.0, hp)),
+            sites,
+            len(radars),
+            contacts,
+            tuple(pos[:2]),
+            reach,
+            round(fps),
+            sum(
+                1
+                for d in alive
+                if d.drone_type in ("ScoutDrone", "InterceptorDrone")
+                and getattr(d, "_cbs_path", None) is not None
+                and len(d._cbs_path) >= 2
+            ),
+        )
+
+
+# The same 24-unit line grid is used for every tool icon.
+GLYPHS = {
+    "city": [
+        [(2, 21), (2, 9), (8, 9), (8, 3), (16, 3), (16, 12), (22, 12), (22, 21), (2, 21)],
+        [(8, 9), (8, 21)],
+        [(16, 12), (16, 21)],
+        [(12, 7), (12, 9)],
+        [(12, 13), (12, 15)],
+    ],
+    "ruined": [
+        [(2, 21), (2, 6), (8, 3), (8, 10), (12, 8), (12, 15), (17, 11), (21, 13), (21, 21), (2, 21)],
+        [(6, 15), (6, 18)],
+        [(16, 17), (16, 21)],
+    ],
+    "coast": [[(2, y), (7, y - 2), (12, y), (17, y - 2), (22, y)] for y in (8, 14, 20)],
+    "pause": [[(9, 5), (9, 19)], [(15, 5), (15, 19)]],
+    "resume": [[(7, 4), (19, 12), (7, 20), (7, 4)]],
+    "restart": [[(3, 4), (3, 10), (9, 10)]],
+    "paths": [[(4, 18), (9, 7), (15, 16), (20, 5)]],
+    "trails": [
+        [(2, 8), (9, 8)],
+        [(4, 13), (7, 13)],
+        [(1, 18), (6, 18)],
+        [(10, 17), (21, 5), (18, 20), (14, 15), (10, 17)],
+    ],
+    "dashed": [[(6, 18), (8, 16)], [(11, 13), (13, 11)], [(16, 8), (18, 6)]],
+    "reset": [
+        [(2, 9), (2, 3), (8, 3)],
+        [(16, 3), (22, 3), (22, 9)],
+        [(2, 15), (2, 21), (8, 21)],
+        [(16, 21), (22, 21), (22, 15)],
+    ],
+    "top": [
+        [(2, 8), (12, 3), (22, 8), (12, 13), (2, 8)],
+        [(2, 13), (12, 18), (22, 13)],
+        [(2, 18), (12, 23), (22, 18)],
+    ],
+    "console": [[(4, 5), (11, 12), (4, 19)], [(13, 19), (21, 19)]],
+    "panel": [[(2, 4), (22, 4), (22, 20), (2, 20), (2, 4)], [(15, 4), (15, 20)]],
+    "shield": [[(12, 2), (21, 6), (20, 14), (17, 19), (12, 22), (7, 19), (4, 14), (3, 6), (12, 2)]],
+    "radar": [[(12, 12), (20, 4)]],
+    "signal": [[(4, 17), (4, 21)], [(9, 13), (9, 21)], [(14, 9), (14, 21)], [(19, 4), (19, 21)]],
+}
+
+
+@lru_cache(maxsize=192)
+def _icon(key, size, color):
+    tile = Image.new("RGBA", (96, 96))
+    d = ImageDraw.Draw(tile)
+    if key == "logo":
+        d.polygon([(3, 67), (48, 8), (93, 67), (48, 45)], fill=color)
+        d.polygon([(20, 77), (48, 56), (76, 77), (48, 71)], fill=TEXT)
+    for path in GLYPHS.get(key, ()):
+        d.line([(4 * x, 4 * y) for x, y in path], color, 12 if key == "pause" else 8, joint="curve")
+    if key == "restart":
+        d.arc((12, 12, 84, 84), 206, 524, fill=color, width=9)
+    if key in ("reset", "radar"):
+        for r in (17,) if key == "reset" else (20, 40):
+            d.ellipse((48 - r, 48 - r, 48 + r, 48 + r), outline=color, width=7)
+    if key in ("paths", "dashed"):
+        for x, y in GLYPHS[key][0] if key == "paths" else [(4, 20), (20, 4)]:
+            d.ellipse((4 * x - 10, 4 * y - 10, 4 * x + 10, 4 * y + 10), fill=color)
+    return tile.resize((size, size), Image.Resampling.LANCZOS)
+
+
+class Strip:
+    """Immediate drawing surface with hit regions in the same coordinate system."""
+
+    def __init__(self, rect, scale, hover=None, background=BG):
+        self.scale = scale
+        self.w, self.h = rect[2] / scale, rect[3] / scale
+        self.image = Image.new("RGB", rect[2:], background)
+        self.draw = ImageDraw.Draw(self.image)
+        self.buttons = {}
+        self.hover = hover
+
+    def px(self, n):
+        return round(n * self.scale)
+
+    def box(self, x, y, w, h, color, radius=0):
+        if w <= 0 or h <= 0:
+            return
+        self.draw.rounded_rectangle(tuple(map(self.px, (x, y, x + w, y + h))), self.px(radius), color)
+
+    def text(self, x, y, value, size=14, color=TEXT, face=REGULAR, align="l", limit=None):
+        font = _font(face, max(1, self.px(size)))
+        value = str(value)
+        if limit and font.getlength(value) > self.px(limit):
+            lo, hi = 0, len(value)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if font.getlength(value[:mid] + "…") <= self.px(limit):
+                    lo = mid
+                else:
+                    hi = mid - 1
+            value = value[:lo] + "…"
+        self.draw.text((self.px(x), self.px(y)), value, color, font=font, anchor=align + "m")
+
+    def icon(self, key, x, y, color, size=18):
+        tile = _icon(key, max(1, self.px(size)), color)
+        self.image.paste(tile, (self.px(x - size / 2), self.px(y - size / 2)), tile)
+
+    def button(self, key, x, y, width, title, active=False, primary=False, enabled=True):
+        over = self.hover == key and enabled
+        if enabled:
+            self.buttons[key] = tuple(map(self.px, (x, y - 19, x + width, y + 19)))
+        fg = (BG if primary else ACCENT if active else TEXT if over else SOFT) if enabled else DIM
+        bg = (
+            ("#8EF3E2" if over else ACCENT)
+            if primary and enabled
+            else HOVER
+            if over
+            else ACTIVE
+            if active
+            else "#1C2B3B"
+        )
+        self.box(x, y - 18, width, 36, bg, 6)
+        center = x + width / 2
+        has_icon = key in GLYPHS
+        if has_icon:
+            self.icon(
+                key, center - ((width * 0.26 if CHINESE else width * 0.31) if title else 0), y, fg, 18
+            )
+        if title:
+            self.text(
+                center + (12 if has_icon else 0), y - 1, title, 14 if CHINESE else 13, fg, BOLD, "m"
+            )
+
+    def hit(self, x, y):
+        return next(
+            (k for k, (left, t, r, b) in self.buttons.items() if left <= x < r and t <= y < b), None
+        )
+
+
+def toolbar(rect, scale, hover, current, loading, paused, finished, failed, elapsed):
+    s = Strip(rect, scale, hover)
+    w, y = s.w, s.h / 2
+    full = w >= 880
+    s.icon("logo", 34, y + 1, ACCENT, 38)
+    if full:
+        s.text(60, y - 1, "AIRCOMBAT", 18, TEXT, BOLD)
+    x = 200 if full else 70
+    s.box(x - 10, 17, 1, 30, RULE)
+    tw = 90 if full else 72
+    for key, labels in MAPS.items():
+        chosen = key == current
+        if not loading and not chosen:
+            s.buttons[key] = tuple(map(s.px, (x, 6, x + tw, s.h - 5)))
+        if chosen or key == hover:
+            s.box(x, 8, tw, s.h - 16, ACTIVE if chosen else HOVER, 5)
+        color = ACCENT if chosen else SOFT
+        s.icon(key, x + tw / 2 - 19, y, color)
+        s.text(x + tw / 2 + 11, y - 1, tr(*labels), 14 if CHINESE else 13, color, BOLD, "m")
+        if chosen:
+            s.box(x + 9, s.h - 3, tw - 18, 3, ACCENT)
+        x += tw + 3
+    if failed:
+        state = tr("切换失败", "Failed")
+    elif loading:
+        state = tr("载入中", "Loading")
+    elif finished:
+        state = tr("已结束", "Ended")
+    elif paused:
+        state = tr("已暂停", "Paused")
+    else:
+        state = tr("运行中", "Live")
+    ink = RED if failed else AMBER if paused or loading or finished else ACCENT
+    x = w - 18
+    pause_width = 91 if full else 80
+    x -= pause_width
+    s.button(
+        "resume" if paused else "pause",
+        x,
+        y,
+        pause_width,
+        tr("继续", "Play") if paused else tr("暂停", "Pause"),
+        primary=True,
+        enabled=not (finished or loading),
+    )
+    x -= 94 if full else 50
+    s.button(
+        "restart", x, y, 86 if full else 42, tr("重开", "Restart") if full else "", enabled=not loading
+    )
+    elapsed = int(elapsed + 1e-6)
+    if w >= 670:
+        s.text(x - 22, y + 1, f"{elapsed // 60:02d}:{elapsed % 60:02d}", 20, TEXT, NUMBERS, "r")
+        x -= 94
+    s.box(x - 75, y - 4, 8, 8, ink, 4)
+    s.text(x - 59, y - 1, state, 14 if CHINESE else 12, ink, BOLD)
+    s.box(0, s.h - 1, w, 1, RULE)
+    return s
+
+
+def controls(rect, scale, hover, toggles, console, feedback):
+    s = Strip(rect, scale, hover)
+    w = s.w
+    s.box(0, 0, w, 1, RULE)
+    full = w >= 865
+    y = s.h - 30
+    x = 18
+    for key, zh, en in (
+        ("paths", "规划路径", "Paths"),
+        ("trails", "飞行轨迹", "Trails"),
+        ("dashed", "目标连线", "Links"),
+    ):
+        width = 111 if full else 78
+        label = tr(zh if full else zh[2:], en)
+        s.button(key, x, y, width, label, active=toggles[key])
+        x += width + 8
+    s.box(x + 7, y - 13, 1, 26, RULE)
+    x += 24
+    for key, zh, en in (("top", "俯视", "Top"), ("reset", "复位", "Reset")):
+        s.button(key, x, y, 84 if full else 42, tr(zh, en) if full else "")
+        x += 92 if full else 50
+    s.button("panel", w - 61, y, 43, "", active=toggles["panel"])
+    s.button("console", w - 169, y, 100, tr("控制台", "Console"), active=console)
+    if w - x > 390:
+        s.text(
+            (x + w - 169) / 2,
+            y - 1,
+            tr("R 复位    P 暂停    T 路径", "R Reset    P Pause    T Paths"),
+            12,
+            DIM,
+            REGULAR,
+            "m",
+        )
+    if console:
+        s.box(0, 0, w, 90, PANEL)
+        s.text(
+            20,
+            19,
+            feedback
+            or "help    paths    trails    dashed    pause    resume    reset    stats    quit",
+            14,
+            SOFT,
+            REGULAR,
+            limit=w - 42,
+        )
+        s.icon("console", 28, 59, ACCENT, 22)
+        for i, (key, zh, en) in enumerate(
+            (
+                ("paste", "粘贴", "Paste"),
+                ("run", "执行", "Run"),
+                ("stats", "统计", "Stats"),
+                ("quit", "退出", "Quit"),
+            )
+        ):
+            s.button(key, w - 322 + i * 78, 59, 70, tr(zh, en), primary=key == "run")
+    return s
+
+
+def plot(s, data, y, h):
+    """North-up world coordinates. Both axes use the same metres-to-pixel scale."""
+    cx, cy = s.w / 2, y + h / 2
+    r = min(h / 2 - 10, (s.w - 48) / 2)
+    s.box(16, y, s.w - 32, h, "#0D1925", 7)
+    for n in range(-3, 4):
+        s.box(cx - 1 + n * r / 3, cy - r, 1, 2 * r, "#1B3141")
+        s.box(cx - r, cy + n * r / 3, 2 * r, 1, "#1B3141")
+    for radius in (r / 3, 2 * r / 3, r):
+        s.draw.ellipse(
+            tuple(map(s.px, (cx - radius, cy - radius, cx + radius, cy + radius))),
+            outline="#305063",
+            width=max(1, s.px(1)),
+        )
+    s.text(26, y + 15, "N", 12, SOFT, NUMBERS)
+    s.text(s.w - 24, y + h - 13, f"{data.reach} m", 11, DIM, NUMBERS, "r")
+
+    def point(x, z):
+        return cx + r * x / data.reach, cy - r * z / data.reach
+
+    for x, z, kind in data.contacts:
+        u, v = point(x, z)
+        if abs(u - cx) > r or abs(v - cy) > r:
+            continue
+        if kind in ("ScoutDrone", "InterceptorDrone"):
+            s.box(u - 2, v - 2, 4, 4, BLUE, 2)
+        else:
+            s.draw.polygon(
+                [(s.px(u + dx), s.px(v + dy)) for dx, dy in ((0, -3), (-2.6, 2), (2.6, 2))], RED
+            )
+    for site in data.radars:
+        x, z = point(*site)
+        s.draw.rectangle(
+            tuple(map(s.px, (x - 3, z - 3, x + 3, z + 3))), outline=ACCENT, width=s.px(1.4)
+        )
+    x, z = point(*data.base)
+    s.draw.polygon([(s.px(x + i), s.px(z + j)) for i, j in ((0, -5), (-5, 0), (0, 5), (5, 0))], TEXT)
+
+
+def sidebar(rect, scale, hover, data):
+    s = Strip(rect, scale, hover, PANEL)
+    w, h = s.w, s.h
+    margin = 18
+    s.box(0, 0, 1, h, RULE)
+    s.icon("radar", margin + 9, 25, ACCENT, 20)
+    s.text(margin + 26, 24, tr("空域态势", "Airspace"), 16, TEXT, BOLD)
+    s.text(w - margin, 25, f"{data.fps} FPS", 13, DIM, NUMBERS, "r")
+    # Keep the force counts and infrastructure visible on short displays.
+    plot_h = min(w - 26, h - 370) if h >= 480 and w >= 210 else 0
+    if plot_h:
+        plot(s, data, 48, plot_h)
+    y = 54 + plot_h
+    off, defense = sum(data.counts[:3]), sum(data.counts[3:])
+    narrow = w < 220
+    for x, color, label, count in [
+        (margin, RED, tr("进攻", "ATK"), off),
+        (w / 2 + 10, BLUE, tr("防守", "DEF"), defense),
+    ]:
+        s.text(x, y + 21, label, 13, color, BOLD)
+        s.text(x + 31, y + 23, count, 22 if narrow else 29, color, NUMBERS)
+    y += 48
+    split = (w - 2 * margin) * (off / (off + defense) if off + defense else 0.5)
+    s.box(margin, y, split, 4, RED if off + defense else RULE, 2)
+    s.box(margin + split + 2, y, w - 2 * margin - split - 2, 4, BLUE if off + defense else RULE, 2)
+    if h - y >= 220:
+        step = min(43, (h - y - 110) / 5)
+        y += 13
+        for (key, zh, en, color), number in zip(TYPES, data.counts):
+            mid = y + step / 2
+            s.box(margin, mid - 4, 8, 8, color, 2)
+            s.text(margin + 17, mid - 1, tr(zh, en), 14, SOFT)
+            if w >= 248 and CHINESE:
+                s.text(margin + 82, mid, en.upper(), 11, DIM, NUMBERS)
+            s.text(w - margin, mid + 1, number, 17, TEXT, NUMBERS, "r")
+            y += step
+    y = min(h - 95, y + 15) if h > 680 else h - 95
+    s.box(margin, y, w - 2 * margin, 1, RULE)
+    hp = data.hp
+    ink = ACCENT if hp > 0.6 else AMBER if hp > 0.3 else RED
+    s.icon("shield", margin + 8, y + 24, ink, 17)
+    s.text(margin + 25, y + 23, tr("基地耐久", "Base HP"), 14, SOFT)
+    s.text(w - margin, y + 25, f"{hp:.0%}", 16, ink, NUMBERS, "r")
+    s.box(margin, y + 41, w - 2 * margin, 6, RULE, 3)
+    s.box(margin, y + 41, (w - 2 * margin) * hp, 6, ink, 3)
+    sites = len(data.radars)
+    ink = RED if not sites and data.radar_count else ACCENT
+    s.icon("signal", margin + 8, y + 70, ink, 17)
+    s.text(margin + 25, y + 70, tr("在线雷达", "Radars"), 14, SOFT)
+    s.text(w - margin, y + 71, f"{sites} / {data.radar_count}", 16, ink, NUMBERS, "r")
+    if h - y > 124:
+        s.icon("paths", margin + 8, y + 103, AMBER, 17)
+        s.text(margin + 25, y + 103, tr("CBS 路径", "CBS paths"), 14, SOFT)
+        s.text(w - margin, y + 104, data.plans, 16, AMBER, NUMBERS, "r")
+    return s
