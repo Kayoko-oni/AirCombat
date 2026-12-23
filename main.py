@@ -602,14 +602,14 @@ def _refresh_radar_targets(offensive: list) -> None:
 
 
 def update_chase_strategy(drones, offensive_target_point, assignment_cfg=None, map_grid=None,
-                          base_position=None, sim_time=None, plan_speed=30.0):
+                          base_position=None, sim_time=None, plan_speed=30.0, traffic=None):
     """输入一个无人机实例列表, 让防守方追击根据任务分配得到的目标进攻方, 进攻方追击传入的offensive_target_point
 
     参数说明：
     - drones: 无人机实例列表
     - offensive_target_point: 进攻方的公共目标点(即基地坐标)
     - assignment_cfg: 任务分配配置
-    - map_grid: 可选的 MapGrid 实例。若提供则尝试使用 CBS 进行二维路径规划
+    - traffic: 批量高度场规划器。未传入时沿用旧版二维 CBS 与逐机跟踪。
     - base_position: 基地坐标 [x,y,z]，用于感知屏蔽计算（屏蔽扇区原点 + 防守方派遣起点）
 
     兼容性：当 map_grid 为 None 时，退化为原有的直接追逐逻辑。
@@ -683,6 +683,9 @@ def update_chase_strategy(drones, offensive_target_point, assignment_cfg=None, m
             tp = drone.target_position
             if tp is not None:
                 drone_target = tp
+        if traffic is not None:
+            traffic.request(drone, drone_target, 0)
+            continue
         used_light_plan = False
         if map_grid is not None:
             try:
@@ -795,9 +798,13 @@ def update_chase_strategy(drones, offensive_target_point, assignment_cfg=None, m
                     defender._assigned_target = None
                 except Exception:
                     pass
-                defender.set_velocity([0.0, 0.0, 0.0])
+                if traffic is None:
+                    defender.set_velocity([0.0, 0.0, 0.0])
 
-        if map_grid is not None and pairs:
+        if traffic is not None:
+            for defender, goal in pairs:
+                traffic.request(defender, goal, 1, target=defender._assigned_target)
+        elif map_grid is not None and pairs:
             signature = tuple(
                 (d.name, getattr(getattr(d, "_assigned_target", None), "name", None))
                 for d in defenders_order
@@ -889,7 +896,7 @@ def update_chase_strategy(drones, offensive_target_point, assignment_cfg=None, m
                     chase_target(defender, target)
                 else:
                     defender.set_velocity([0.0, 0.0, 0.0])
-    elif free_defenders:
+    elif free_defenders and traffic is None:
         for defender in free_defenders:
             defender.set_velocity([0.0, 0.0, 0.0])
 
@@ -909,7 +916,18 @@ def update_chase_strategy(drones, offensive_target_point, assignment_cfg=None, m
                        (_a.position[1] - _d.position[1]) ** 2)
                 if _d2 < _best:
                     _best, _nearest = _d2, _a
-            if _nearest is not None:
+            if traffic is not None:
+                if _nearest is not None:
+                    goal = _nearest.position
+                else:
+                    # Stable patrol slot even when neighbours change assignment.
+                    if not hasattr(_d, "_patrol_angle"):
+                        _d._patrol_angle = _idx * 2.399963
+                    angle = _d._patrol_angle
+                    goal = (base_position[0] + _patrol_r*math.cos(angle),
+                            base_position[1] + _patrol_r*math.sin(angle), base_position[2]+30.)
+                traffic.request(_d, goal, 1, target=_nearest)
+            elif _nearest is not None:
                 chase_target(_d, _nearest, map_grid=map_grid)
             else:
                 _ang = _idx * 2.399963
@@ -1323,7 +1341,7 @@ def run_simulation(config: dict):
         except Exception:
             _bg_obj = None
     _surface = getattr(_bg_obj, "surface", None) if _bg_obj is not None else None
-    # S9b-1：有地形时关闭 2D 规划/避障（保 FPS），只靠地形钳制
+    # 旧二维模式在地形场景停用。高度场模式始终使用 active_grid 和地表。
     _move_grid = None if _surface is not None else active_grid
     _gmode = str((config.get("visual", {}) or {}).get("ground_mode", "plane") or "plane").lower()
     if _gmode != "plane" and _bg_obj is not None and getattr(_bg_obj, "has_ground", False):
@@ -1348,6 +1366,14 @@ def run_simulation(config: dict):
     plan_speed = float(config.get("path_planning", {}).get("plan_speed", 30.0))
     _ground_z = float((config.get("visual", {}) or {}).get("ground_z") or 0.0)
     min_flight_altitude = _ground_z + float(config.get("simulation", {}).get("min_flight_altitude", 5.0))
+    traffic = None
+    nav_cfg = config.get("path_planning", {})
+    if nav_cfg.get("height_aware", True):
+        from algorithms.airspace import Airspace
+        from algorithms.traffic import Traffic
+        space = Airspace(active_grid, _surface, min_flight_altitude,
+                         float(nav_cfg.get("climb_clearance", 5.)))
+        traffic = Traffic(space, frame_time, nav_cfg)
     if _ground_z > 0:
         LOGGER.info("[Ground] ground_z=%.2f min_flight_altitude=%.2f", _ground_z, min_flight_altitude)
     # 生成间隔支持从配置读取，便于做小规模仿真
@@ -1449,14 +1475,18 @@ def run_simulation(config: dict):
                 base_position=base_position,
                 sim_time=sim_elapsed,
                 plan_speed=plan_speed,
+                traffic=traffic,
             ) #进攻方的目标点暂时设定为基地位置
-            update_path_followers(alive_drones, sim_elapsed)
+            if traffic is not None:
+                traffic.step(sim_elapsed)
+            else:
+                update_path_followers(alive_drones, sim_elapsed)
 
             # 更新每架无人机的追逐策略 """
 
             #7. 更新存活无人机的位置
             #7.0 S8b-6a-1：移动前先抬到地表以上，避免 move_drone 把机体按到台地内部
-            if _surface is not None and getattr(_surface, "valid", False):
+            if traffic is None and _surface is not None and getattr(_surface, "valid", False):
                 for drone in alive_drones:
                     try:
                         floor_z = float(_surface.height_at(drone.position[0], drone.position[1])) + 5.0
@@ -1465,6 +1495,9 @@ def run_simulation(config: dict):
                     except Exception:
                         pass
             for drone in alive_drones:
+                if traffic is not None:
+                    traffic.advance(drone, frame_time)
+                    continue
                 move_drone(
                     drone,
                     frame_time,
@@ -1535,6 +1568,9 @@ def run_simulation(config: dict):
                 time.sleep(frame_time - elapsed)   # GUI 保 30 fps；headless 全速
             frame_start = time.perf_counter()
     finally:
+        if traffic is not None:
+            LOGGER.info("[Navigation] plans=%d deferred_frames=%d stops=%d",
+                        traffic.plans, traffic.deferred, traffic.stops)
         LOGGER.info("[Avoid] blocked=%d detour=%d climb=%d",
                     _AVOID_STATS["blocked"], _AVOID_STATS["detour"], _AVOID_STATS["climb"])
         _print_drone_count_report()

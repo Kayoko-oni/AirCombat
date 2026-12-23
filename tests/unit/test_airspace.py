@@ -1,0 +1,185 @@
+"""Behaviour tests for 3D motion. No rendering or model files required."""
+from math import dist, hypot
+from time import perf_counter
+from types import SimpleNamespace
+import unittest
+
+import numpy as np
+
+from algorithms.airspace import Airspace, length
+from algorithms.cbs_pathplan import cbs_velocity_window, _velocity_conflict
+from algorithms.traffic import Traffic
+from drones.base_drone import BaseDrone
+from utils.map_grid import MapGrid
+
+
+def grid():
+    return MapGrid([], bounds=(0, 0, 100, 100), cell_size=10.)
+
+
+def wall(height, wide=False):
+    g = grid()
+    column = (5, slice(None) if wide else 5)
+    g.obstacle_grid[column] = True
+    g.obstacle_height[column] = height
+    return Airspace(g)
+
+
+class FlightTest(unittest.TestCase):
+    a, b = (5., 55., 10.), (95., 55., 10.)
+
+    def test_overflight_and_sloped_clearance(self):
+        space = wall(40.)
+        a, b = (5., 55., 70.), (95., 55., 48.)
+        self.assertEqual(space.route(a, b, perf_counter()+1), [a, b])
+        self.assertTrue(space.clear(a, b))
+        self.assertFalse(space.clear(a, self.b))
+        self.assertFalse(space.clear(self.b, a))
+
+    def test_high_wall_detour(self):
+        space = wall(200.)
+        route = space.route(self.a, self.b, perf_counter()+1)
+        self.assertLess(length(route), length(space.over(self.a, self.b)))
+        self.assertTrue(any(p[1] != 55 for p in route))
+        for a, b in zip(route, route[1:]):
+            self.assertTrue(space.clear(a, b))
+
+    def test_profile_under_deadline(self):
+        space = wall(40., True)
+        route = space.route(self.a, self.b, perf_counter()-1)
+        self.assertEqual((route[0], route[-1]), (self.a, self.b))
+        self.assertGreaterEqual(max(q[2] for q in route), 45)
+        for a, b in zip(route, route[1:]):
+            self.assertTrue(space.clear(a, b))
+
+    def test_ceiling_and_bounds(self):
+        space = wall(400., True)
+        self.assertEqual(space.route(self.a, self.b, perf_counter()+1), [])
+        self.assertFalse(space.clear(self.a, (-1., 55., 10.)))
+        self.assertFalse(space.clear(self.a, (5., 55., 351.)))
+
+    def test_corner_and_tunnelling(self):
+        space = wall(70.)
+        self.assertFalse(space.clear((45., 55., 10.), (55., 45., 10.)))
+        self.assertFalse(space.clear(self.a, self.b))
+        d = BaseDrone("fly", "test", list(self.a), [90., 0., 0.], max_speed=100.)
+        nav = Traffic(space, 1., {})
+        nav.advance(d, 1.)
+        self.assertEqual(d.position, list(self.a))
+
+    def test_offset_terrain(self):
+        surface = SimpleNamespace(valid=True, min_x=17., min_y=12., cell=10.,
+                                  max_z=np.array([[35.]]))
+        space = Airspace(grid(), surface)
+        self.assertEqual(space.project((25, 21, 0))[2], 40.)
+        self.assertFalse(space.clear((1., 15., 15.), (45., 15., 15.)))
+
+    def test_conflicting_and_separated_altitudes(self):
+        p, q = (35., 50., 40.), (65., 50., 40.)
+        u, v = (30., 0., 0.), (-30., 0., 0.)
+        self.assertTrue(_velocity_conflict(p, u, q, v, 1., 4.))
+        self.assertFalse(_velocity_conflict(p, u, (65., 50., 45.), v, 1., 4.))
+        speeds = cbs_velocity_window([p, q], [u, v], [30., 30.], Airspace(grid()),
+                                     4., 1., perf_counter()+1)
+        self.assertIsNotNone(speeds)
+        self.assertFalse(_velocity_conflict(p, speeds[0], q, speeds[1], 1., 4.))
+
+    def test_follower_over_crest(self):
+        space = wall(45., True)
+        nav = Traffic(space, 1/30, {})
+        d = BaseDrone("fly", "test", list(self.a), max_speed=30.)
+        for tick in range(220):
+            pos = tuple(d.position)
+            nav.request(d, self.b, 1)
+            nav.step(tick/30)
+            nav.advance(d, 1/30)
+            self.assertLessEqual(hypot(*d.velocity), 30.00001)
+            self.assertTrue(space.clear(pos, d.position))
+        self.assertLess(dist(d.position, self.b), .2)
+        self.assertLess(nav.plans, 4)
+
+    def test_moving_goal_does_not_pull_back_to_cached_cell(self):
+        nav = Traffic(Airspace(MapGrid([], cell_size=5.)), 1/30, {})
+        d = BaseDrone("d", "InterceptorDrone", [0., 0., 50.], [35., 0., 0.], max_speed=35.)
+        for k in range(30):
+            x = 3.+k*.8
+            nav.request(d, (x, 0., 50.), 1)
+            nav.step(k/30)
+            nav.advance(d, 1/30)
+            self.assertGreaterEqual(d.velocity[0], 0.)
+            self.assertLessEqual(d.position[0], x+.8+1e-6)
+        self.assertLess(abs(d.position[0]-27.), .1)
+        self.assertEqual(nav.plans, 1)
+
+    def test_closing_speed_brakes_before_crossing(self):
+        nav = Traffic(Airspace(MapGrid([], cell_size=20.)), 1/30, {})
+        d = BaseDrone("d", "InterceptorDrone", [0., 0., 50.], [35., 0., 0.], max_speed=35.)
+        target = BaseDrone("a", "AttackDrone", [19., 0., 50.], [-24., 0., 0.])
+        gaps = []
+        for k in range(30):
+            nav.request(d, target.position, 1, target=target)
+            nav.step(k/30)
+            nav.advance(d, 1/30)
+            target.update_position(1/30)
+            gaps.append(target.position[0]-d.position[0])
+        self.assertGreaterEqual(min(gaps), -1e-6)
+        self.assertLess(gaps[-1], .1)
+        self.assertTrue(all(a >= b for a, b in zip(gaps, gaps[1:])))
+
+    def test_reassignment_within_cooldown(self):
+        nav = Traffic(Airspace(MapGrid([], cell_size=20.)), 1/30, {})
+        d = BaseDrone("d", "InterceptorDrone", [0., 0., 50.], [35., 0., 0.], max_speed=35.)
+        for k, x in enumerate((40., -40.)):
+            target = BaseDrone(str(k), "AttackDrone", [x, 0., 50.])
+            nav.request(d, target.position, 1, target=target)
+            nav.step(k/30)
+            nav.advance(d, 1/30)
+        self.assertLess(d.velocity[0], 0.)
+        self.assertEqual(d._cbs_goal, (-40., 0., 50.))
+
+    def test_moving_goal_loses_visibility(self):
+        space = wall(90.)
+        nav = Traffic(space, 1/30, {})
+        d = BaseDrone("d", "InterceptorDrone", [5., 55., 10.], max_speed=35.)
+        for k, x in enumerate((49.9, 50.1)):
+            nav.request(d, (x, 55., 10.), 1)
+            nav.step(k/30)
+            nav.advance(d, 1/30)
+        self.assertEqual(nav.plans, 2)
+        self.assertTrue(all(space.clear(a, b) for a, b in zip(d._cbs_path, d._cbs_path[1:])))
+
+
+    def test_one_hundred_routes(self):
+        space = Airspace(grid())
+        nav = Traffic(space, 1/30, {"frame_budget_ms": .3, "separation": 0.})
+        fleet = [BaseDrone(str(i), "test", [2., i+.5, 30.]) for i in range(100)]
+        for tick in range(110):
+            for i, d in enumerate(fleet):
+                nav.request(d, (90., i+.5, 30.), 1)
+            nav.step(tick/30)
+            for d in fleet:
+                nav.advance(d, 1/30)
+        self.assertEqual(nav.plans, 100)
+        self.assertTrue(all(d.position[0] > 2 for d in fleet))
+
+    def test_assignment_mask_and_los(self):
+        from algorithms.auction_assign import ImprovedAuctionConfig, _build_cma_enhanced_utility
+        g = wall(80.).grid
+        drones = [BaseDrone(str(i), "test", list(point)) for i, point in enumerate((self.a, self.a, self.b))]
+        cfg = ImprovedAuctionConfig()
+        batch = _build_cma_enhanced_utility(drones[:2], drones[2:], cfg, g)
+        scalar = SimpleNamespace(max_height_along_line=g.max_height_along_line)
+        ref = _build_cma_enhanced_utility(drones[:2], drones[2:], cfg, scalar)
+        np.testing.assert_allclose(batch, ref)
+        mask = np.array([False, True])
+        masked = _build_cma_enhanced_utility(drones[:2], drones[2:], cfg, g, mask)
+        self.assertEqual(masked[1, 0], -cfg.out_of_range_penalty)
+
+    def test_batch_matches_bresenham(self):
+        rng = np.random.default_rng(813)
+        g = grid()
+        g.obstacle_height[:] = rng.random(g.obstacle_grid.shape)
+        a = rng.uniform(-25, 120, (31, 3))
+        b = rng.uniform(-25, 120, (39, 3))
+        expected = [[g.max_height_along_line(x, y) for y in b] for x in a]
+        np.testing.assert_array_equal(g.pairwise_max_height(a, b), expected)

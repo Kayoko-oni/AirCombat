@@ -631,10 +631,6 @@ def _build_cma_enhanced_utility(
     n_att = len(attackers)
     utility = np.zeros((n_def, n_att), dtype=np.float64)
 
-    # EW 干扰：被干扰防守方效用置底，拍卖直接排除
-    if jammed_mask is not None and jammed_mask.any():
-        utility[jammed_mask, :] = -cfg.out_of_range_penalty
-
     defender_positions = _build_positions(defenders, cfg)
     attacker_positions = _build_positions(attackers, cfg)
     defender_velocities = _build_velocities(defenders)
@@ -648,142 +644,80 @@ def _build_cma_enhanced_utility(
     else:
         relative_score_matrix = np.zeros_like(distance_matrix)
 
-    defender_loads = np.asarray([_estimate_defender_load(d) for d in defenders], dtype=np.float64)
-    load_term = cfg.load_balance_weight * (1.0 - defender_loads)
-    task_urgencies = np.asarray(
-        [
-            _estimate_attacker_urgency(a, cfg.max_operational_distance, attacker_positions[idx])
-            for idx, a in enumerate(attackers)
-        ],
-        dtype=np.float64,
-    )
+    if not n_def or not n_att:
+        return utility
+    # Compute drone features once. Columns correspond to tasks throughout.
+    resources = np.array([_defender_resource_scores(d) for d in defenders])
+    energy, health = resources.T
+    availability = 1. - np.clip(.7*(1.-energy) + .3*(1.-health), 0., 1.)
+    task = np.array([_attacker_scores(a, cfg.max_operational_distance, pos)
+                     for a, pos in zip(attackers, attacker_positions)])
+    proximity, speed, attack, hp = task.T
+    urgency = np.clip(.35*proximity + .25*speed + .25*attack + .15*hp, 0., 1.)
+    reach = cfg.max_operational_distance
+    closeness = 1.-np.clip(distance_matrix/reach, 0., 1.) if reach > 0 else np.ones_like(distance_matrix)
+    feasibility = np.clip(cfg.response_distance_weight*closeness
+                          + cfg.response_energy_weight*energy[:, None]
+                          + cfg.response_health_weight*health[:, None], 0., 1.)
 
-    spatial_radius = cfg.spatial_query_radius if cfg.spatial_query_radius > 0 else cfg.max_operational_distance
-    spatial_index = None
-    if cfg.enable_spatial_partition:
-        spatial_index = _build_spatial_index(defender_positions, cfg.spatial_cell_size)
+    # Same square of spatial bins as _query_spatial_index, without visiting empty bins.
+    radius = cfg.spatial_query_radius if cfg.spatial_query_radius > 0 else reach
+    valid = np.ones_like(distance_matrix, dtype=bool)
+    if cfg.enable_spatial_partition and cfg.spatial_cell_size > 0 and radius > 0:
+        size = cfg.spatial_cell_size
+        da = np.floor(defender_positions[:, :2]/size)
+        db = np.floor(attacker_positions[:, :2]/size)
+        valid = np.max(abs(da[:, None]-db[None, :]), axis=2) <= math.ceil(radius/size)
+        valid[:, ~valid.any(axis=0)] = True
 
-    for attacker_idx, attacker in enumerate(attackers):
-        # Stage-1 提议：选择离该任务最近的防守方作为提议者。
-        attacker_pos = attacker_positions[attacker_idx]
-        distance_row = distance_matrix[:, attacker_idx]
-        relative_row = relative_score_matrix[:, attacker_idx]
+    links = _pairwise_distance_matrix(defender_positions, defender_positions,
+                                      cfg.height_weight) <= 1.5*cfg.communication_range
+    responders = np.zeros_like(valid)
+    for col in range(n_att):
+        candidates = np.flatnonzero(valid[:, col]).tolist()
+        top = _select_top_k_proposers(distance_matrix[:, col], candidates, cfg.top_k_proposers)
+        connected = valid[:, col] & links[top].any(axis=0)
+        if not connected.any():
+            connected[top[0]] = True
+        responders[:, col] = connected & (feasibility[:, col] >= cfg.response_threshold)
+        if not responders[:, col].any():
+            responders[top[0], col] = True
+            feasibility[top[0], col] = 0.
 
-        spatial_candidates: List[int]
-        if spatial_index is not None and spatial_radius > 0:
-            spatial_candidates = _query_spatial_index(
-                spatial_index,
-                attacker_pos,
-                cfg.spatial_cell_size,
-                spatial_radius,
-            )
-            if spatial_candidates:
-                spatial_candidates = sorted(set(spatial_candidates))
-            if not spatial_candidates:
-                spatial_candidates = list(range(n_def))
+    # Masked column-wise softmax, same five features as _cma_attention_scores.
+    defender_speed = np.clip(np.linalg.norm(defender_velocities, axis=1)/_MAX_SPEED_REF, 0., 1.)
+    power = np.array([_ratio(getattr(d, "attack_power", 0.), _MAX_ATTACK_POWER_REF)
+                      for d in defenders])
+    logits = (closeness*proximity + defender_speed[:, None]*speed + health[:, None]*hp
+              + power[:, None]*attack + availability[:, None]*urgency)
+    logits /= math.sqrt(5)*max(cfg.attention_temperature, 1e-6)
+    logits[~responders] = -np.inf
+    weights = np.exp(logits - logits.max(axis=0))
+    weights /= weights.sum(axis=0)
+    response = np.where(responders, cfg.feasibility_weight*feasibility +
+                        cfg.attention_weight*weights, -cfg.non_responder_penalty)
+    if cfg.enable_los and map_grid is not None:
+        if hasattr(map_grid, "pairwise_max_height"):
+            roofs = map_grid.pairwise_max_height(defender_positions, attacker_positions)
+            z = np.minimum(defender_positions[:, None, 2], attacker_positions[None, :, 2])
+            response[(roofs > 0) & (z <= roofs+cfg.los_height_margin)] -= cfg.los_blocked_penalty
         else:
-            spatial_candidates = list(range(n_def))
-
-        candidate_mask = np.zeros(n_def, dtype=bool)
-        candidate_mask[spatial_candidates] = True
-
-        # Stage-1 提议：选取 Top-K 最近防守方（避免单点故障）。
-        top_k = max(1, min(cfg.top_k_proposers, len(spatial_candidates)))
-        proposer_indices = _select_top_k_proposers(distance_row, spatial_candidates, k=top_k)
-
-        # Stage-2 响应：取所有提议者通信邻居的并集。
-        comm_candidates_set: set = set()
-        for proposer_idx in proposer_indices:
-            proposer_delta = defender_positions - defender_positions[proposer_idx]
-            proposer_delta[:, 2] = proposer_delta[:, 2] * abs(cfg.height_weight)
-            proposer_distances = np.linalg.norm(proposer_delta, axis=1)
-            neighbors = _collect_candidates(
-                proposer_distances,
-                cfg.communication_range,
-                spatial_candidates,
-            )
-            comm_candidates_set.update(neighbors)
-        comm_candidates = sorted(comm_candidates_set)
-        if not comm_candidates:
-            comm_candidates = [proposer_indices[0]]
-        feasible_scores = _response_feasibility_scores(
-            defenders,
-            distance_row,
-            cfg,
-            comm_candidates,
-        )
-
-        feasible_map = {
-            idx
-            : score
-            for idx, score in zip(comm_candidates, feasible_scores)
-            if score >= cfg.response_threshold
-        }
-        if not feasible_map:
-            feasible_map = {proposer_indices[0]: 0.0}
-        responders = list(feasible_map)
-        responder_set = set(responders)
-
-        # Stage-3 选择：在可响应集合内进行注意力匹配打分。
-        attention_map = _cma_attention_scores(
-            defenders,
-            attacker,
-            attacker_pos,
-            responders,
-            cfg,
-            distance_row,
-        )
-        urgency = float(task_urgencies[attacker_idx])
-
-        base_row = -cfg.distance_weight * (distance_row / max(1e-9, cfg.max_operational_distance))
-        base_row = base_row + cfg.relative_speed_weight * relative_row
-        utility[:, attacker_idx] = base_row + load_term + cfg.urgency_weight * urgency
-
-        if spatial_index is not None and spatial_radius > 0:
-            utility[~candidate_mask, attacker_idx] = -cfg.out_of_range_penalty
-
-        los_mask = None
-        if cfg.enable_los and map_grid is not None:
-            los_mask = np.ones(n_def, dtype=bool)
-            for idx in spatial_candidates:
-                los_mask[idx] = _line_of_sight(
-                    defender_positions[idx], attacker_pos, map_grid, cfg.los_height_margin
-                )
-            if spatial_index is not None and spatial_radius > 0:
-                los_mask[~candidate_mask] = False
-
-        for defender_idx, defender in enumerate(defenders):
-            if spatial_index is not None and spatial_radius > 0 and not candidate_mask[defender_idx]:
-                continue
-
-            responder_term = 0.0
-            if defender_idx in responder_set:
-                feasibility = float(feasible_map.get(defender_idx, 0.0))
-                attention = float(attention_map.get(defender_idx, 0.0))
-                responder_term += cfg.feasibility_weight * feasibility
-                responder_term += cfg.attention_weight * attention
-            else:
-                # 非响应节点直接降权，避免通信受限时被误选。
-                responder_term -= cfg.non_responder_penalty
-
-            los_term = 0.0
-            if los_mask is not None and not los_mask[defender_idx]:
-                los_term -= cfg.los_blocked_penalty
-
-            defender_name = str(getattr(defender, "name", ""))
-            attacker_name = str(getattr(attacker, "name", ""))
-            previous = _LAST_TARGET_BY_DEFENDER.get(defender_name)
-            if previous == attacker_name:
-                # 维持原锁定目标会获得粘性奖励，降低抖动重分配。
-                switch_term = cfg.sticky_assignment_bonus
-            elif previous is None:
-                switch_term = 0.0
-            else:
-                # 有历史目标但本轮切换时施加惩罚。
-                switch_term = -cfg.reassignment_penalty
-
-            utility[defender_idx, attacker_idx] += responder_term + los_term + switch_term
-
+            for i, j in zip(*np.nonzero(valid)):
+                if not _line_of_sight(defender_positions[i], attacker_positions[j],
+                                      map_grid, cfg.los_height_margin):
+                    response[i, j] -= cfg.los_blocked_penalty
+    previous = np.array([_LAST_TARGET_BY_DEFENDER.get(str(getattr(d, "name", "")))
+                         for d in defenders], dtype=object)[:, None]
+    names = np.array([str(getattr(a, "name", "")) for a in attackers])
+    switch = np.where(previous == names, cfg.sticky_assignment_bonus,
+                      np.where(np.equal(previous, None), 0., -cfg.reassignment_penalty))
+    utility = (-cfg.distance_weight*(distance_matrix/max(1e-9, reach))
+               + cfg.relative_speed_weight*relative_score_matrix
+               + cfg.load_balance_weight*availability[:, None] + cfg.urgency_weight*urgency)
+    utility += response + switch
+    utility[~valid] = -cfg.out_of_range_penalty
+    if jammed_mask is not None and jammed_mask.any():
+        utility[jammed_mask, :] = -cfg.out_of_range_penalty
     return utility
 
 

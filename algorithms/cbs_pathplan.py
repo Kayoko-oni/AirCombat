@@ -1,8 +1,10 @@
-"""基于网格的 CBS（Conflict-Based Search）多机路径规划。
+"""CBS（Conflict-Based Search）多机路径规划。
+
+cbs_velocity_window 为高度场模式的三维短时冲突求解器。
+以下说明针对兼容模式的二维路径与时间表接口。
 
 相对旧实现的关键变化（公开函数签名保持兼容）：
-- 低层 A* 在 (格子, 时刻) 上搜索。约束与时间相关，旧版只按格子去重，
-  既可能漏掉"等一会儿再走"的解，也会让部分约束永远无法满足。
+- 低层采用安全区间搜索（SIPP），把等待展开成逐 tick 路径。
 - 冲突检测同时覆盖顶点冲突与交换（边）冲突。
 - 停在目标格的 agent 不再被加约束：改由移动的一方绕行，并把它转成静态障碍，
   避免旧版"给已停在终点的 agent 加约束 -> 永远不可满足 -> 死循环"。
@@ -14,7 +16,7 @@
   `cbs_plan_schedules` 返回原始 tick 轨迹 `(points, times)`，供 PathFollower 执行。
 
 坐标与时间：只在 XY 上规划；一步 = 一次移动或原地等待，代价 1。低层用加权 Chebyshev
-启发式（_H_WEIGHT=1.5，路径代价不超过最优的 1.5 倍；改成 1.0 即严格 A*）。
+启发式（_H_WEIGHT=1.5）。高层允许快速可行解，不保证全局最优。
 返回路径是折线，最后停留由调用方/执行器保证。
 z 取目标高度，目标高度为 0 时取起点高度；若飞行高度需要参与避障，应另做 2.5D。
 """
@@ -108,7 +110,7 @@ def _flat_occupancy(map_grid) -> Optional[bytes]:
 
 
 def _a_star_cells(start: Cell, goal: Cell, map_grid,
-                  time_limit_s: float = 0.05) -> Optional[List[Cell]]:
+                  time_limit_s: float = 0.05, *, metric=False) -> Optional[List[Cell]]:
     """无约束单机 A*：只按格子去重，用于初始解和 a_star_plan_world。
 
     无约束时不存在"等一会儿再走"的必要，因此不进入时间维，速度快很多。
@@ -125,17 +127,21 @@ def _a_star_cells(start: Cell, goal: Cell, map_grid,
 
     def heuristic(cell: Cell) -> float:
         dx, dy = abs(cell[0] - goal[0]), abs(cell[1] - goal[1])
-        return (dx if dx > dy else dy) * _H_WEIGHT
+        if metric:  # Physical distance: consistent octile heuristic.
+            return max(dx, dy) + (2**.5-1)*min(dx, dy)
+        return max(dx, dy) * _H_WEIGHT
 
     openq = [(heuristic(start), 0, start)]
-    best_g: Dict[Cell, int] = {start: 0}
+    best_g: Dict[Cell, float] = {start: 0}
     came: Dict[Cell, Cell] = {}
+    # 静态加权搜索只扩展每格一次，避免长墙附近反复重开。
+    expanded = set()
     t_begin = time.perf_counter()
     pops = 0
 
     while openq:
         pops += 1
-        if (pops & 63) == 0 and time.perf_counter() - t_begin > time_limit_s:
+        if (pops & 15) == 0 and time.perf_counter() - t_begin > time_limit_s:
             return None
         _, neg_g, cell = heapq.heappop(openq)
         g = -neg_g
@@ -148,7 +154,7 @@ def _a_star_cells(start: Cell, goal: Cell, map_grid,
             return path
         if g > best_g.get(cell, _INF_T):
             continue
-        ng = g + 1
+        expanded.add(cell)
         for dx, dy in _OFFSETS:
             if dx == 0 and dy == 0:
                 continue
@@ -157,14 +163,34 @@ def _a_star_cells(start: Cell, goal: Cell, map_grid,
                 continue
             if dx and dy and (is_wall(cell[0] + dx, cell[1]) or is_wall(cell[0], cell[1] + dy)):
                 continue
-            if ng >= best_g.get((nx, ny), _INF_T):
+            ng = g + (2**.5 if metric and dx and dy else 1)
+            if (nx, ny) in expanded or ng >= best_g.get((nx, ny), _INF_T):
                 continue
             best_g[(nx, ny)] = ng
             came[(nx, ny)] = cell
             # f 相同时优先扩展更深的节点（-ng）；对角加极小罚值，让同代价路径更直
-            diag_eps = _DIAG_EPS if (dx and dy) else 0.0
+            diag_eps = _DIAG_EPS if (not metric and dx and dy) else 0.0
             heapq.heappush(openq, (ng + heuristic((nx, ny)) + diag_eps, -ng, (nx, ny)))
     return None
+
+
+def _safe_intervals(vertex_blocks):
+    """按格子合并闭区间禁令，返回补集。缺省格始终可用。"""
+    blocked = {}
+    for x, y, lo, hi in vertex_blocks:
+        blocked.setdefault((x, y), []).append((lo, hi))
+    result = {}
+    for cell, spans in blocked.items():
+        free = []
+        first = 0
+        for lo, hi in sorted(spans):
+            if first < lo:
+                free.append((first, lo - 1))
+            first = max(first, hi + 1)
+        if first <= _INF_T:
+            free.append((first, _INF_T))
+        result[cell] = free
+    return result
 
 
 def _a_star_on_grid(start: Cell, goal: Cell, map_grid,
@@ -172,115 +198,76 @@ def _a_star_on_grid(start: Cell, goal: Cell, map_grid,
                     edge_blocks: Sequence[Tuple[int, int, int, int, int]] = (),
                     time_limit_s: float = 0.05,
                     horizon: Optional[int] = None) -> Optional[List[Cell]]:
-    """在 (格子, 时刻) 状态空间上做 A*；g 就等于时刻，所以无需 best_g。
-
-    vertex_blocks: (gx, gy, t0, t1)，t0<=t<=t1 期间禁止进入该格
-    edge_blocks:   (x1, y1, x2, y2, t)，禁止 t 时刻从 (x1,y1) 走到 (x2,y2)
-    返回包含起点与终点的格子列表；无解或超时返回 None。
-    """
-    if not vertex_blocks and not edge_blocks:
+    """SIPP：同一安全区间内，早到可通过等待覆盖晚到。边约束按出发时刻计。"""
+    if not vertex_blocks and not edge_blocks and horizon is None:
         return _a_star_cells(start, goal, map_grid, time_limit_s)
 
+    deadline = time.perf_counter() + time_limit_s
     w, h = map_grid.width, map_grid.height
     flat = _flat_occupancy(map_grid)
-    if flat is not None:
-        def is_wall(gx: int, gy: int) -> bool:
-            return flat[gx * h + gy]
+    if flat is None:
+        wall = map_grid.is_grid_occupied
     else:
-        is_wall = map_grid.is_grid_occupied
-    start = (int(start[0]), int(start[1]))
-    goal = (int(goal[0]), int(goal[1]))
-    if not (0 <= goal[0] < w and 0 <= goal[1] < h) or is_wall(*goal):
+        def wall(x, y):
+            return flat[x * h + y]
+
+    intervals = _safe_intervals(vertex_blocks)
+    always = ((0, _INF_T),)
+    initial = intervals.get(start, always)
+    final = intervals.get(goal, always)
+    if not initial or initial[0][0] or not final or final[-1][1] != _INF_T:
         return None
-
-    # 约束按格子索引，避免每次扩展都扫描整个约束列表
-    vmap: Dict[Cell, List[Tuple[int, int]]] = {}
-    max_ct = 0
-    for x, y, t0, t1 in vertex_blocks:
-        vmap.setdefault((x, y), []).append((t0, t1))
-        max_ct = max(max_ct, t0, t1 if t1 < _INF_T else t0)
-    edge_set = set(edge_blocks)
-    for e in edge_blocks:
-        max_ct = max(max_ct, e[4])
-
-    def blocked(cell: Cell, t: int) -> bool:
-        for a, b in vmap.get(cell, ()):
-            if a <= t <= b:
-                return True
-        return False
-
-    def can_wait(cell: Cell, t0: int, t1: int) -> bool:
-        """t0 时刻在该格的状态，能否只靠等待到达 t1。"""
-        for a, b in vmap.get(cell, ()):
-            if a <= t1 and b >= t0:
-                return False
-        return True
-
-    def can_stay(cell: Cell, t: int) -> bool:
-        """到 t 时刻为止，之后是否还能一直停在该格。"""
-        for _, b in vmap.get(cell, ()):
-            if b >= t:
-                return False
-        return True
-
-    def heuristic(cell: Cell) -> float:
-        dx, dy = abs(cell[0] - goal[0]), abs(cell[1] - goal[1])
-        return (dx if dx > dy else dy) * _H_WEIGHT
-
-    h0 = heuristic(start)
+    edges = set(edge_blocks)
     if horizon is None:
-        horizon = min(4096, max_ct + 2 * h0 + 64)
-    if start == goal and can_stay(goal, 0):
-        return [start]
+        last = max((a if b >= _INF_T else b for _, _, a, b in vertex_blocks), default=0)
+        last = max(last, max((e[-1] for e in edges), default=0))
+        distance = max(abs(start[0]-goal[0]), abs(start[1]-goal[1]))
+        horizon = min(4096, last + int(2 * _H_WEIGHT * distance) + 64)
 
-    t_begin = time.perf_counter()
-    openq = [(h0, 0, start)]
-    # best_t[cell] = 目前到达该格的最早时刻；若更早的状态可以原地等到当前时刻，
-    # 当前状态就是被支配的，可以跳过。这一剪枝把时间维拉回接近普通 A* 的规模。
-    best_t: Dict[Cell, int] = {start: 0}
-    seen = {(start[0], start[1], 0)}
-    came: Dict[Tuple[int, int, int], Cell] = {}
+    # 区间右端唯一标识该格的一个安全区间。父指针按实际时刻保存，允许重新打开。
+    queue = [(0, 0, start, initial[0][1])]
+    best = {(start, initial[0][1]): 0}
+    parent = {}
     pops = 0
-
-    while openq:
-        pops += 1
-        if (pops & 63) == 0 and time.perf_counter() - t_begin > time_limit_s:
+    while queue:
+        if pops % 32 == 0 and time.perf_counter() > deadline:
             return None
-        _, t, cell = heapq.heappop(openq)
-        if cell == goal and can_stay(goal, t):
+        pops += 1
+        _, neg_t, cell, end = heapq.heappop(queue)
+        t = -neg_t
+        if t != best[cell, end]:
+            continue
+        if cell == goal and end == _INF_T:
             path = [cell]
-            key = (cell[0], cell[1], t)
-            while key in came:
-                parent = came[key]
-                path.append(parent)
-                key = (parent[0], parent[1], key[2] - 1)
+            while t:
+                cell, prev = parent[cell, t]
+                path.extend([cell] * (t - prev))
+                t = prev
             path.reverse()
             return path
 
-        nt = t + 1
-        if nt > horizon:
-            continue
-        for dx, dy in _OFFSETS:
-            nx, ny = cell[0] + dx, cell[1] + dy
-            if not (0 <= nx < w and 0 <= ny < h) or is_wall(nx, ny):
+        x, y = cell
+        latest = min(end + 1, horizon)
+        for dx, dy in _OFFSETS[:-1]:
+            nx, ny = x + dx, y + dy
+            if not (0 <= nx < w and 0 <= ny < h) or wall(nx, ny):
                 continue
-            # 禁止切角穿墙
-            if dx and dy and (is_wall(cell[0] + dx, cell[1]) or is_wall(cell[0], cell[1] + dy)):
+            if dx and dy and (wall(nx, y) or wall(x, ny)):
                 continue
-            if blocked((nx, ny), nt):
-                continue
-            if (dx or dy) and (cell[0], cell[1], nx, ny, t) in edge_set:
-                continue
-            if (nx, ny, nt) in seen:
-                continue
-            prev = best_t.get((nx, ny))
-            if prev is not None and prev <= nt and can_wait((nx, ny), prev, nt):
-                continue
-            seen.add((nx, ny, nt))
-            best_t[(nx, ny)] = nt if prev is None else min(prev, nt)
-            came[(nx, ny, nt)] = cell
-            diag_eps = _DIAG_EPS if (dx and dy) else 0.0
-            heapq.heappush(openq, (nt + heuristic((nx, ny)) + diag_eps, nt, (nx, ny)))
+            dest = (nx, ny)
+            for lo, hi in intervals.get(dest, always):
+                if lo > latest:
+                    break
+                arrival = max(t + 1, lo)
+                limit = min(hi, latest, best.get((dest, hi), _INF_T) - 1)
+                while arrival <= limit and (x, y, nx, ny, arrival - 1) in edges:
+                    arrival += 1
+                if arrival > limit:
+                    continue
+                best[dest, hi] = arrival
+                parent[dest, arrival] = cell, t
+                f = arrival + _H_WEIGHT * max(abs(nx-goal[0]), abs(ny-goal[1]))
+                heapq.heappush(queue, (f + (_DIAG_EPS if dx and dy else 0), -arrival, dest, hi))
     return None
 
 
@@ -305,18 +292,16 @@ def _iter_conflicts(paths: Sequence[Sequence[Cell]]):
                     seen[c] = i
         if t + 1 >= t_max:
             continue
-        for i in range(n):
-            pi = paths[i]
-            a0 = pi[t] if t < len(pi) else pi[-1]
-            a1 = pi[t + 1] if t + 1 < len(pi) else pi[-1]
-            if a0 == a1:
+        # 只记录移动边，反向查找交换冲突，每拍 O(n)。
+        moves = {}
+        for i, path in enumerate(paths):
+            if t + 1 >= len(path) or path[t] == path[t + 1]:
                 continue
-            for j in range(i + 1, n):
-                pj = paths[j]
-                b0 = pj[t] if t < len(pj) else pj[-1]
-                b1 = pj[t + 1] if t + 1 < len(pj) else pj[-1]
-                if b0 != b1 and a0 == b1 and b0 == a1:
-                    yield ("edge", i, j, a0, a1, t)
+            a, b = path[t], path[t + 1]
+            j = moves.get((b, a))
+            if j is not None:
+                yield ("edge", j, i, b, a, t)
+            moves[a, b] = i
 
 
 def _find_conflict(paths: Sequence[Sequence[Cell]]):
@@ -485,6 +470,22 @@ def _pad(paths: List, dropped: int) -> List:
     return list(paths) + [[] for _ in range(dropped)]
 
 
+def _stagger_starts(paths, deadline):
+    """按输入逆序尝试短暂错峰。只接受整组通过冲突检测的方案。"""
+    accepted = []
+    for path in reversed(paths):
+        for delay in range(len(paths)):
+            if time.perf_counter() >= deadline:
+                return None
+            candidate = (path[0],) * delay + path
+            if all(_find_conflict((other, candidate)) is None for other in accepted):
+                accepted.append(candidate)
+                break
+        else:
+            return None
+    return tuple(reversed(accepted))
+
+
 class _Node:
     """CBS 约束树节点：约束集 + 当前各路路径 + 代价（路径步数之和）。"""
 
@@ -566,17 +567,17 @@ def _plan_grid(agents: List[Any], map_grid, max_agents: int,
     # 4) 高层 CBS：约束树 + 闭集
     root = _Node(frozenset(), tuple(paths))
     openq = [root]
-    closed: Set[frozenset] = set()
+    queued = {root.constraints}
+    # 兄弟分支常共享某一架的全部约束。只缓存本轮成功路径。
+    cache = {}
     nodes = 0
+    stagger_at = 1 if time.perf_counter() > (t_begin + deadline) / 2 else 3 * total
     last = root
     solution = None
     while openq:
         if time.perf_counter() > deadline:
             break
         node = heapq.heappop(openq)
-        if node.constraints in closed:
-            continue
-        closed.add(node.constraints)
         nodes += 1
 
         last = node
@@ -585,22 +586,34 @@ def _plan_grid(agents: List[Any], map_grid, max_agents: int,
             solution = node.paths
             break
 
+        # 多机争用同一通道会产生大量近似等价的分支。先给 CBS 若干次
+        # 展开机会，再尝试一次有界错峰；失败后继续原约束树。
+        if nodes == stagger_at and len(paths) >= 3:
+            solution = _stagger_starts(root.paths, deadline)
+            if solution is not None:
+                break
+
         for agent, constraint in _branch(conflict, node.paths):
             if constraint in node.constraints:
                 continue
             new_constraints = node.constraints | {constraint}
-            if new_constraints in closed:
+            if new_constraints in queued:
                 continue
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
                 break
-            vblocks, eblocks = _split_constraints(new_constraints, agent)
-            new_path = _a_star_on_grid(starts[agent], goals[agent], map_grid,
-                                       vblocks, eblocks, time_limit_s=min(0.05, remaining))
-            if new_path is None:
-                continue
+            local = frozenset(c for c in new_constraints if c[0] == agent)
+            path = cache.get(local)
+            if path is None:
+                vblocks, eblocks = _split_constraints(local, agent)
+                planned = _a_star_on_grid(starts[agent], goals[agent], map_grid,
+                                          vblocks, eblocks, time_limit_s=min(0.05, remaining))
+                if planned is None:
+                    continue
+                path = cache[local] = tuple(planned)
             new_paths = list(node.paths)
-            new_paths[agent] = tuple(new_path)
+            new_paths[agent] = path
+            queued.add(new_constraints)
             heapq.heappush(openq, _Node(new_constraints, tuple(new_paths)))
 
     elapsed_ms = (time.perf_counter() - t_begin) * 1000.0
@@ -619,6 +632,66 @@ def _plan_grid(agents: List[Any], map_grid, max_agents: int,
     result = [None if i in bad else last.paths[i] for i in range(len(last.paths))]
     result += [None] * (total - len(result))
     return (result, z_values, dropped) if any(result) else ([], [], dropped)
+
+
+def _velocity_conflict(p, v, q, w, horizon, radius):
+    """Test the closest point of two simultaneous 3D line segments."""
+    x, y, z = p[0]-q[0], p[1]-q[1], p[2]-q[2]
+    u, s, r = v[0]-w[0], v[1]-w[1], v[2]-w[2]
+    t = min(horizon, max(0., -(x*u+y*s+z*r)/max(1e-12, u*u+s*s+r*r)))
+    return (x+t*u)**2 + (y+t*s)**2 + (z+t*r)**2 < radius**2
+
+
+def cbs_velocity_window(positions, preferred, caps, space, radius, horizon, deadline):
+    """Bounded CBS over constant-velocity primitives for one local conflict group.
+
+    Child constraints exclude one agent's current primitive, so low-level
+    replanning just advances to its next least-cost permitted velocity. The
+    first solved node minimizes summed squared deviation over this finite menu.
+    No claim of optimality outside this window. None means use local steering.
+    """
+    from math import dist, hypot
+    menus = []
+    for p, v, cap in zip(positions, preferred, caps):
+        if time.perf_counter() >= deadline:
+            return None
+        x, y, z = v
+        norm = hypot(x, y)
+        u, w = (y/norm, -x/norm) if norm > 1e-6 else (1., 0.)
+        options = [v, (x*.65, y*.65, z*.65), (0., 0., 0.)]
+        for side in (1., -1.):
+            offset = side*min(cap*.6, 1.25*radius/horizon)
+            options.extend(((x+u*offset, y+w*offset, z), (x, y, z+offset)))
+        menu = []
+        for option in options:
+            scale = min(1., cap/max(1e-8, hypot(*option)))
+            vel = tuple(f*scale for f in option)
+            end = tuple(a+b*horizon for a, b in zip(p, vel))
+            if space.clear(p, end):
+                menu.append((dist(vel, v)**2, vel))
+        if not menu:
+            return None
+        menus.append(sorted(menu, key=lambda pair: pair[0]))
+
+    root = (0,)*len(menus)
+    queue = [(sum(m[0][0] for m in menus), root)]
+    seen = {root}
+    while queue and len(seen) <= 64 and time.perf_counter() < deadline:
+        _, node = heapq.heappop(queue)
+        speed = [m[k][1] for m, k in zip(menus, node)]
+        conflict = next(((i, j) for i in range(len(node)) for j in range(i)
+                         if _velocity_conflict(positions[i], speed[i], positions[j],
+                                               speed[j], horizon, radius)), None)
+        if conflict is None:
+            return speed
+        for i in conflict:
+            if node[i]+1 >= len(menus[i]):
+                continue
+            child = node[:i]+(node[i]+1,)+node[i+1:]
+            if child not in seen:
+                seen.add(child)
+                heapq.heappush(queue, (sum(m[k][0] for m, k in zip(menus, child)), child))
+    return None
 
 
 def cbs_plan_paths(agents: List[Any], map_grid=None, max_agents: int = 6,

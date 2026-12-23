@@ -273,6 +273,9 @@ class PathFollower:
             vz = max(-self.climb_speed, min(self.climb_speed, dz / remain_v))
         self.drone.set_velocity([vx, vy, vz])
 
-        if hdist < self.tolerance:
+        # 重复航点表示原地等待，不能因距离为零而提前结束。
+        waiting = (self.idx > 0 and target == self.points[self.idx - 1]
+                   and elapsed < self.times[self.idx])
+        if hdist < self.tolerance and not waiting:
             self.idx += 1
         return not self.finished()

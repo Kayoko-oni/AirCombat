@@ -129,6 +129,33 @@ class MapGrid:
                     max_h = float(h)
         return max_h
     
+    def pairwise_max_height(self, starts, ends):
+        """Batch version of max_height_along_line, with the same Bresenham ties."""
+        def indices(points):
+            q = (points[:, :2] - (self.min_x, self.min_y)) / self.cell_size
+            return np.clip(q.astype(np.int32), 0, [self.width-1, self.height-1]).astype(np.int32)
+
+        a, b = indices(starts), indices(ends)
+        dx = b[None, :, 0] - a[:, None, 0]
+        dy = b[None, :, 1] - a[:, None, 1]
+        steps = np.maximum(abs(dx), abs(dy))
+        result = np.empty(steps.size)
+        # Bound the temporary sample matrix even on a fine grid.
+        chunk = max(1, 100000 // (int(steps.max(initial=0))+1))
+        for offset in range(0, steps.size, chunk):
+            sl = slice(offset, offset+chunk)
+            n = steps.ravel()[sl, None]
+            k = np.minimum(n, np.arange(n.max()+1, dtype=np.int32))
+            row = np.arange(offset, min(offset+chunk, steps.size)) // len(b)
+
+            def axis(delta, dim):
+                diff = delta.ravel()[sl, None]
+                advance = (abs(diff)*k + np.maximum(0, n-1)//2) // np.maximum(1, n)
+                return a[row, dim, None] + np.sign(diff)*advance
+
+            result[sl] = self.obstacle_height[axis(dx, 0), axis(dy, 1)].max(axis=1)
+        return result.reshape(steps.shape)
+
     @classmethod
     def from_arrays(cls, obstacle_grid, obstacle_height, cell_size, bounds):
         mg = cls([], cell_size=cell_size, bounds=bounds)

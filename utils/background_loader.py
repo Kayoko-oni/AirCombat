@@ -228,12 +228,12 @@ def load_background(config: dict, path: Optional[str] = None) -> Background:
     asset = _resolve_asset(config, path)
     z_offset, min_h, extent = _map_params(config)
 
-    key = (backend, asset, z_offset, min_h, extent)
+    surface_flag = bool((config.get("scene") or {}).get("surface_placement"))
+    key = (backend, asset, z_offset, min_h, extent, surface_flag)
     cached = _CACHE.get(key)
     if cached is not None:
         return cached
 
-    surface_flag = bool((config.get("scene") or {}).get("surface_placement"))
     if backend == "model":
         bg = _load_model(asset, z_offset, min_h, extent, build_surface=surface_flag)
     else:
