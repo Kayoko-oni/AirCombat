@@ -37,6 +37,25 @@ class SceneOverlayTest(unittest.TestCase):
 
 
 class MapNavigationTest(unittest.TestCase):
+    def test_replay_has_no_live_references(self):
+        from Visual.flight_history import FlightHistory
+        from drones.base_drone import BaseDrone
+        history = FlightHistory(2, 1)
+        a, b = BaseDrone("a", "ScoutDrone"), BaseDrone("b", "AttackDrone")
+        a._assigned_target = b
+        a._cbs_path = [a.position, b.position]
+        for x in (1., 2., 3.):
+            a.position[0] = x
+            history.capture([a, b], 90.)
+        history.seek(10., False)
+        frame, _ = history.read(True)
+        self.assertIs(frame[0]._assigned_target, frame[1])
+        self.assertEqual(frame[0]._cbs_path[0][0], 2.)
+        frame[0].position[0] = 8.
+        self.assertEqual(a.position[0], 3.)
+        history.live()
+        self.assertIsNone(history.cursor)
+
     @patch.dict(os.environ, {"AIRCOMBAT_SCENE": "coast"})
     def test_map_selection_ignores_startup_overlay(self):
         path = Path(main.__file__).with_name("config.yaml")

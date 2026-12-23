@@ -74,6 +74,9 @@ class Cockpit:
         v = self.view
         if self.layout is None or not v.is_open:
             return
+        history = getattr(v, "_history", None)
+        replay = isinstance(getattr(history, "cursor", None), int)
+        ago = (len(history.frames)-1-history.cursor)/history.fps if replay else 0.
         self.paint(
             "top",
             ui.toolbar,
@@ -82,7 +85,8 @@ class Cockpit:
             v.paused,
             v._round_over,
             self.failed,
-            int(v._sim_elapsed + 1e-6),
+            max(0, int(v._sim_elapsed-ago+1e-6)),
+            replay,
         )
         self.paint("side", ui.sidebar, self.snapshot)
         toggles = dict(

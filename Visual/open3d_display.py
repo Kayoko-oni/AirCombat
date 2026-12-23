@@ -12,6 +12,7 @@ from utils.map_grid import MapGrid
 
 from drones.base_drone import BaseDrone
 from Visual.cockpit import Cockpit
+from Visual.flight_history import FlightHistory
 from Visual.render_utils import (
     create_path_line,
     create_drone_model_mesh,
@@ -122,6 +123,9 @@ class Open3DDisplay:
         self._cmd_queue = []
         self._last_drones = []
         self._last_health = 0.
+        self._history = FlightHistory(30, 0)
+        self._replay_fleet = None
+        self.navigation_stats = {}
         self._ui = Cockpit(self)
         self._cmd_edit = self._ui.editor
 
@@ -848,6 +852,10 @@ class Open3DDisplay:
     def set_config(self, config) -> None:
         """由 main 注入合并后的配置（含 AIRCOMBAT_SCENE 覆盖），S8b-4d。"""
         self._config = config
+        sim = config.get("simulation", {})
+        self._history = FlightHistory(sim.get("fps", 30), sim.get("replay_seconds", 10))
+        self._replay_fleet = None
+        self.navigation_stats = {}
         self.current_map = (config.get("scene") or {}).get("name", "city")
         if hasattr(self, "_ui"):
             self._ui.feedback = ""
@@ -952,7 +960,30 @@ class Open3DDisplay:
             if not self.is_open:
                 return
         if self.is_open:
+            history = getattr(self, "_history", None)
+            if history is not None and history.cursor is not None and (history.playing or self._replay_fleet is None):
+                fleet, hp = history.read(self.enable_trails)
+                self._replay_fleet = fleet
+                self._draw_fleet(fleet, True)
+                self._ui.sample(fleet, hp, force=not history.playing)
+                self.scene_widget.force_redraw()
+                if history.playing:
+                    if history.cursor+1 < len(history.frames):
+                        history.cursor += 1
+                    else:
+                        self._end_replay()
+                        self._feedback("Replay complete")
             self.window.post_redraw()
+
+    def _end_replay(self):
+        if self._history.cursor is None:
+            return
+        self._history.live()
+        self._replay_fleet = None
+        self._drone_yaw.clear()
+        self._draw_fleet(self._last_drones, True)
+        self._ui.sample(self._last_drones, self._last_health, True)
+        self.scene_widget.force_redraw()
 
     def _on_cmd_value_changed(self, text: str):
         if self.is_open and text.strip():
@@ -969,7 +1000,21 @@ class Open3DDisplay:
         arg = parts[1].lower() if len(parts) > 1 else None
         try:
             if head == "help":
-                msg = "cmd: help | paths [on|off] | trails [on|off] | dashed [on|off] | pause | resume | reset | stats | quit"
+                msg = "paths | trails | dashed | replay [s] | seek [s] | live | pause | resume | reset | stats | quit"
+            elif head in ("replay", "seek"):
+                history = self._history
+                history.seek(float(arg or 5), head == "replay")
+                self.paused = True
+                self._replay_fleet = None
+                self._drone_yaw.clear()
+                for key, effect in list(self.active_effects.items()):
+                    self._remove_effect_geometry(key, effect)
+                self._refresh_map_controls()
+                offset = (len(history.frames)-1-history.cursor)/history.fps
+                msg = f"{head} -{offset:.1f}s | live / resume"
+            elif head == "live":
+                self._end_replay()
+                msg = "Current frame"
             elif head == "paths":
                 self.show_paths = (not self.show_paths) if arg is None else (arg == "on")
                 msg = f"paths {'on' if self.show_paths else 'off'}"
@@ -983,10 +1028,14 @@ class Open3DDisplay:
                 msg = "Round over. Restart or select a map."
             elif head == "pause":
                 self.paused = True
-                self._ui.sample(self._last_drones, self._last_health, True)
+                if self._history.cursor is not None:
+                    self._history.playing = False
+                shown = self._last_drones if self._replay_fleet is None else self._replay_fleet
+                self._ui.sample(shown, self._last_health, True)
                 self._refresh_map_controls()
                 msg = "paused (time frozen)"
             elif head == "resume":
+                self._end_replay()
                 self.paused = False
                 if hasattr(self, "_last_fps_tick"):
                     del self._last_fps_tick
@@ -1000,6 +1049,10 @@ class Open3DDisplay:
                 paths = sum(1 for d in active if getattr(d, "_cbs_path", None))
                 msg = (f"FPS={self._fps_current:.1f} frame={self._frame_counter} "
                        f"drones={len(active)} paths={paths} paused={self.paused}")
+                if self.navigation_stats:
+                    stats = self.navigation_stats
+                    msg += (f" CBS={stats['cbs_groups']} reserved={stats['reservations']}"
+                            f" holds={stats['holds']} stops={stats['stops']}")
                 print(f"[Stats] {msg}")
             elif head == "quit":
                 self.paused = False
@@ -1010,7 +1063,10 @@ class Open3DDisplay:
         except Exception as exc:      # 任何命令异常都只回显
             msg = f"error: {exc}"
         if head in ("paths", "trails", "dashed") and (self.paused or self._round_over):
-            self._rebuild_lines(self._last_drones)
+            if self._history.cursor is not None:
+                self._replay_fleet = None
+            else:
+                self._rebuild_lines(self._last_drones)
         self._feedback(msg)
 
     def _reset_camera(self, overhead=False):
@@ -1092,7 +1148,7 @@ class Open3DDisplay:
                         material_assign.base_color = (.20, .86, 1., 1.)
                         self._safe_add_dynamic_geometry(f"assign_{drone.name}", dash, material_assign)
 
-        # S7a：CBS 规划路径（T 键开关；只在 rebuild 帧画）
+        # Reference routes. Local separation can divert the aircraft briefly.
         if self.show_paths:
             for d in drones:
                 if d.destroyed or d.drone_type in self.offensive_types:
@@ -1111,32 +1167,7 @@ class Open3DDisplay:
                     mat.line_width = 1.0
                     self._safe_add_dynamic_geometry(f"cbspath_{d.name}", line, mat)
 
-    def update(self, drones: List[BaseDrone], detections, base_health: float, base_position):
-        if not self.is_open:
-            return
-        if not self._window_icon_applied:
-            self._apply_window_icon()
-
-        # S7c/S7d：帧边界统一消费命令（pause 时由 main 直接调 process_commands）
-        self._last_drones = list(drones)
-        self._last_health = base_health
-        self.process_commands()
-        if not self.is_open:      # quit 请求在主循环结束时统一关窗
-            return
-
-        if not self.map_initialized:
-            self._init_map_data()
-        if not self.static_objects_added:
-            self._add_static_objects(base_position)
-        self._sync_radar_geoms()   # S9b-3：被摧毁的雷达锥体移除
-        self._update_base_indicator()
-        self._update_radar_indicators()
-
-        self._frame_counter += 1
-        if self.minimal_mode:      # D2：只刷场景，不更新任何几何/HUD
-            return
-        rebuild = (self._frame_counter % self.geometry_update_every) == 0
-
+    def _draw_fleet(self, drones, rebuild):
         # S10: optional GLB drone model (per-type opt-in)
         _vis_cfg = (self._config or {}).get("visual") or {}
         _drone_assets = _vis_cfg.get("drone_assets") or {}
@@ -1249,6 +1280,38 @@ class Open3DDisplay:
                 self.scene_widget.scene.remove_geometry(geom_name)
                 del self.drone_geoms[geom_name]
                 self._drone_yaw.pop(geom_name, None)
+
+    def update(self, drones: List[BaseDrone], detections, base_health: float, base_position):
+        if not self.is_open:
+            return
+        if not self._window_icon_applied:
+            self._apply_window_icon()
+
+        # S7c/S7d：帧边界统一消费命令（pause 时由 main 直接调 process_commands）
+        self._last_drones = list(drones)
+        self._last_health = base_health
+        if not self.paused:
+            self._history.capture(drones, base_health)
+        self.process_commands()
+        if self._history.cursor is not None:
+            return
+        if not self.is_open:      # quit 请求在主循环结束时统一关窗
+            return
+
+        if not self.map_initialized:
+            self._init_map_data()
+        if not self.static_objects_added:
+            self._add_static_objects(base_position)
+        self._sync_radar_geoms()   # S9b-3：被摧毁的雷达锥体移除
+        self._update_base_indicator()
+        self._update_radar_indicators()
+
+        self._frame_counter += 1
+        if self.minimal_mode:      # D2：只刷场景，不更新任何几何/HUD
+            return
+        rebuild = (self._frame_counter % self.geometry_update_every) == 0
+
+        self._draw_fleet(drones, rebuild)
 
         # ===== 3. 处理持久化的坠毁/爆炸特效 =====
         import time

@@ -58,6 +58,72 @@ def normalize_mesh(mesh, target_extent=1000.0, z_offset=0.0, return_transform=Fa
     return mesh, T
 
 
+def rasterize_roofs(mesh, cell_size, bounds, passage_layers=None):
+    """Conservative triangle heights on MapGrid's own XY lattice (x first).
+
+    Project all faces, including vertical walls, thin roofs and flat terrain.
+    A cell touched on a boundary belongs to both sides. No voxel-centre rounding.
+    """
+    x0, y0, x1, y1 = bounds
+    shape = (int((x1-x0)/cell_size)+1, int((y1-y0)/cell_size)+1)
+    heights = np.full(shape, -np.inf)
+    for level in passage_layers or ():
+        passage_layers[level] = (np.full(shape, -np.inf), np.full(shape, np.inf))
+
+    def accumulate(xy, top, bottom):
+        np.maximum.at(heights, xy, top)
+        for level, (lower, upper) in (passage_layers or {}).items():
+            np.maximum.at(lower, xy, np.where(bottom <= level, top, -np.inf))
+            np.minimum.at(upper, xy, np.where(top >= level, bottom, np.inf))
+
+    vertices = np.asarray(mesh.vertices)
+    faces = np.asarray(mesh.triangles)
+    # Limit scratch arrays on large models. Most faces fit in a single cell.
+    for first in range(0, len(faces), 16384):
+        triangles = vertices[faces[first:first+16384]]
+        xy = (triangles[:, :, :2] - (x0, y0)) / cell_size
+        lo = np.maximum(0, np.floor(xy.min(axis=1)-1e-8).astype(int))
+        hi = np.minimum(np.subtract(shape, 1), np.floor(xy.max(axis=1)+1e-8).astype(int))
+        size = np.maximum(0, hi-lo+1)
+        counts = size[:, 0]*size[:, 1]
+        top = triangles[:, :, 2].max(axis=1)
+        bottom = triangles[:, :, 2].min(axis=1)
+        single = counts == 1
+        accumulate(tuple(lo[single].T), top[single], bottom[single])
+        counts[single] = 0
+        idx = np.repeat(np.arange(len(counts)), counts)
+        if not len(idx):
+            continue
+        offset = np.arange(len(idx)) - (counts.cumsum()-counts)[idx]
+        ix, iy = np.divmod(offset, size[idx, 1])
+        ix += lo[idx, 0]
+        iy += lo[idx, 1]
+        # The box bounds above cover the two grid axes. Test the remaining
+        # separating axes (edge normals) against the cell's support interval.
+        inside = np.ones(len(idx), dtype=bool)
+        for k in range(3):
+            a = xy[:, k]
+            dx, dy = (xy[:, (k+1) % 3] - a).T
+            ex, ey = (xy[:, (k+2) % 3] - a).T
+            area = dx*ey-dy*ex
+            center = dx[idx]*(iy+.5-a[idx, 1])-dy[idx]*(ix+.5-a[idx, 0])
+            radius = (.5+1e-8)*(abs(dx[idx])+abs(dy[idx]))+1e-10
+            inside &= (center+radius >= np.minimum(0., area[idx])) & (
+                center-radius <= np.maximum(0., area[idx]))
+        # A large sloping triangle need not raise the entire hillside to its peak.
+        # Both the face maximum and the plane maximum over the box are upper bounds.
+        normal = np.cross(triangles[:, 1]-triangles[:, 0], triangles[:, 2]-triangles[:, 0])
+        slope = np.zeros((len(normal), 2))
+        tilted = abs(normal[:, 2]) > 1e-10
+        slope[tilted] = -cell_size*normal[tilted, :2]/normal[tilted, 2, None]
+        sx, sy = slope[idx].T
+        upper = (triangles[idx, 0, 2] + sx*(ix+(sx>0)-xy[idx, 0, 0])
+                 + sy*(iy+(sy>0)-xy[idx, 0, 1]))
+        z = np.where(tilted[idx], np.minimum(top[idx], upper), top[idx])
+        accumulate((ix[inside], iy[inside]), z[inside], bottom[idx[inside]])
+    return heights
+
+
 def voxelize_mesh(mesh, cell_size=20.0, map_bounds=(-600, -600, 600, 600),
                   min_obstacle_height=2.0):
     """把已归一化的 mesh 体素化成二维障碍网格。

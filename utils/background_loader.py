@@ -22,7 +22,7 @@ import numpy as np
 import open3d as o3d
 
 from utils.map_grid import MapGrid
-from utils.obj_voxelizer import normalize_mesh, voxelize_mesh
+from utils.obj_voxelizer import normalize_mesh, rasterize_roofs, voxelize_mesh
 
 REPO = Path(__file__).resolve().parents[1]
 DEFAULT_ASSET = "Data/maps/3d66.com_JJI54558918189.obj"
@@ -114,6 +114,7 @@ class Background:
     ground_z: float = 0.0                      # 该地面所在高度
     ground_area_ratio: float = 0.0             # 水平地面面积 / bbox 面积
     surface: Any = None                        # S8b-6a：TerrainSurface
+    layout_grid: Any = None                    # Stable placement of bases, radars and spawns
 
 
 def _detect_model_ground(mesh) -> tuple[bool, float, float]:
@@ -178,7 +179,7 @@ def _map_params(config: dict) -> tuple[float, float, float]:
     return z_off, min_h, extent
 
 
-def _grid_from_mesh(mesh, min_obstacle_height: float) -> MapGrid:
+def _layout_grid(mesh, min_obstacle_height: float) -> MapGrid:
     g, h, cell, bounds = voxelize_mesh(mesh, min_obstacle_height=min_obstacle_height)
     return MapGrid.from_arrays(g, h, cell, bounds)
 
@@ -189,7 +190,7 @@ def _load_legacy(asset: str, z_offset: float, min_h: float, extent: float) -> Ba
         raise RuntimeError(f"background asset empty: {asset}")
     mesh, T = normalize_mesh(mesh, target_extent=extent, z_offset=z_offset, return_transform=True)
     return Background(kind="legacy", mesh=mesh, model=None, transform=T,
-                      grid=_grid_from_mesh(mesh, min_h))
+                      layout_grid=_layout_grid(mesh, min_h))
 
 
 def _transform_render_mesh(mesh, transform):
@@ -227,20 +228,26 @@ def _load_model(asset: str, z_offset: float, min_h: float, extent: float,
         LOGGER.warning("[Surface] grid=%dx%d max_z=%.1f flat_ratio=%.2f",
                        surface.w, surface.h, float(surface.max_z.max()), flat)
     return Background(kind="model", mesh=merged, model=model, transform=T,
-                      grid=_grid_from_mesh(merged, min_h),
+                      layout_grid=_layout_grid(merged, min_h),
                       has_ground=has_ground, ground_z=ground_z, ground_area_ratio=ratio,
                       surface=surface)
 
 
 def load_background(config: dict, path: Optional[str] = None) -> Background:
-    """按配置加载背景；同 (backend, path, z_offset, min_h) 复用缓存。"""
+    """按场景与规划分辨率缓存归一化模型、布置网格和飞行高度场。"""
     vis = config.get("visual", {}) or {}
     backend = str(vis.get("background_backend", "legacy") or "legacy").strip().lower()
     asset = _resolve_asset(config, path)
     z_offset, min_h, extent = _map_params(config)
 
     surface_flag = bool((config.get("scene") or {}).get("surface_placement"))
-    key = (backend, asset, z_offset, min_h, extent, surface_flag)
+    cell = float(config.get("map", {}).get("path_cell_size", 5.0))
+    if not np.isfinite(cell) or cell <= 0:
+        raise ValueError("map.path_cell_size must be finite and positive")
+    levels = tuple(sorted(set(map(float, config.get("map", {}).get("passage_altitudes", ())))))
+    if not all(np.isfinite(levels)):
+        raise ValueError("map.passage_altitudes must contain finite heights")
+    key = (backend, asset, z_offset, min_h, extent, surface_flag, cell, levels)
     cached = _CACHE.get(key)
     if cached is not None:
         return cached
@@ -249,5 +256,16 @@ def load_background(config: dict, path: Optional[str] = None) -> Background:
         bg = _load_model(asset, z_offset, min_h, extent, build_surface=surface_flag)
     else:
         bg = _load_legacy(asset, z_offset, min_h, extent)
+    layout = bg.layout_grid
+    layout.obstacle_height.flags.writeable = False
+    bounds = (layout.min_x, layout.min_y, layout.max_x, layout.max_y)
+    passages = dict.fromkeys(levels)
+    roofs = rasterize_roofs(bg.mesh, cell, bounds, passages)
+    ground = bg.ground_z if bg.has_ground else z_offset
+    occupied = roofs >= ground + min_h
+    bg.grid = MapGrid.from_arrays(occupied, np.where(occupied, roofs, 0.), cell, bounds)
+    # A cliff, thin roof or raised platform is solid even with zero vertical thickness.
+    bg.grid.surface_heights = roofs
+    bg.grid.passage_layers = passages
     _CACHE[key] = bg
     return bg

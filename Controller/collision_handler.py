@@ -20,21 +20,22 @@ def detect_collisions(drones: List[BaseDrone], min_distance: float = 8.0) -> Lis
         返回一个列表(list), 其元素为一个包含两个无人机对象的元组(tuple)
         也就是说, 这个函数的输入是所有无人机的列表, 输出是发生了碰撞的无人机的组合的列表
     """
-    collisions = []
-    for i in range(len(drones)):
-        for j in range(i + 1, len(drones)):
-            if not drones[i].is_alive() or not drones[j].is_alive():
-                continue
-            
-            # 判断是否同一阵营
-            is_offensive_i = is_offensive_type(drones[i].drone_type)
-            is_offensive_j = is_offensive_type(drones[j].drone_type)
-            if is_offensive_i == is_offensive_j:
-                continue  # 同一阵营，跳过碰撞检测
-            
-            if distance(drones[i].position, drones[j].position) < min_distance:
-                collisions.append((drones[i], drones[j]))
-    return collisions
+    if min_distance <= 0:
+        return []
+    # Sweep on X, rejecting distant candidates before the 3D distance test.
+    # Return pairs in input order because damage resolution is order dependent.
+    active = sorted((d.position[0], i, is_offensive_type(d.drone_type), d.position)
+                    for i, d in enumerate(drones) if d.is_alive())
+    pairs = []
+    left = 0
+    for right, (x, i, team, p) in enumerate(active):
+        while x-active[left][0] >= min_distance:
+            left += 1
+        for _, j, other, q in active[left:right]:
+            if team != other and abs(p[1]-q[1]) < min_distance and abs(p[2]-q[2]) < min_distance:
+                if distance(p, q) < min_distance:
+                    pairs.append((min(i, j), max(i, j)))
+    return [(drones[i], drones[j]) for i, j in sorted(pairs)]
 
 
 

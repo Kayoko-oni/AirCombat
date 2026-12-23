@@ -18,6 +18,7 @@ class MapGrid:
         self.obstacle_grid = np.zeros((self.width, self.height), dtype=bool)
         # 每个格子的最大建筑高度（世界坐标 z 的最高点），用于简单的 Z 轴避障判断
         self.obstacle_height = np.zeros((self.width, self.height), dtype=float)
+        self._sightlines = None
 
         # 标记每个建筑覆盖的网格，并记录该格的最高建筑顶点高度
         for (cx, cy, cz), (sx, sy, sz) in buildings:
@@ -136,25 +137,44 @@ class MapGrid:
             return np.clip(q.astype(np.int32), 0, [self.width-1, self.height-1]).astype(np.int32)
 
         a, b = indices(starts), indices(ends)
-        dx = b[None, :, 0] - a[:, None, 0]
-        dy = b[None, :, 1] - a[:, None, 1]
+        if not len(a) or not len(b):
+            return np.empty((len(a), len(b)))
+        # Only immutable scene grids reuse rays. Direction matters for Bresenham
+        # ties. Altitudes and all moving assignment features are still live.
+        result = np.empty(len(a)*len(b))
+        cacheable = not self.obstacle_height.flags.writeable
+        if cacheable:
+            src = a[:, 0].astype(np.int64)*self.height+a[:, 1]
+            dst = b[:, 0].astype(np.int64)*self.height+b[:, 1]
+            keys = (src[:, None]*self.obstacle_height.size + dst).ravel()
+        if cacheable and self._sightlines is not None:
+            old_keys, old_values = self._sightlines
+            loc = np.minimum(np.searchsorted(old_keys, keys), len(old_keys)-1)
+            result[:] = old_values[loc]
+            pending = np.flatnonzero(old_keys[loc] != keys)
+        else:
+            pending = np.arange(result.size)
+        row, col = np.divmod(pending, len(b))
+        dx = b[col, 0] - a[row, 0]
+        dy = b[col, 1] - a[row, 1]
         steps = np.maximum(abs(dx), abs(dy))
-        result = np.empty(steps.size)
         # Bound the temporary sample matrix even on a fine grid.
         chunk = max(1, 100000 // (int(steps.max(initial=0))+1))
         for offset in range(0, steps.size, chunk):
             sl = slice(offset, offset+chunk)
-            n = steps.ravel()[sl, None]
+            n = steps[sl, None]
             k = np.minimum(n, np.arange(n.max()+1, dtype=np.int32))
-            row = np.arange(offset, min(offset+chunk, steps.size)) // len(b)
 
             def axis(delta, dim):
-                diff = delta.ravel()[sl, None]
+                diff = delta[sl, None]
                 advance = (abs(diff)*k + np.maximum(0, n-1)//2) // np.maximum(1, n)
-                return a[row, dim, None] + np.sign(diff)*advance
+                return a[row[sl], dim, None] + np.sign(diff)*advance
 
-            result[sl] = self.obstacle_height[axis(dx, 0), axis(dy, 1)].max(axis=1)
-        return result.reshape(steps.shape)
+            result[pending[sl]] = self.obstacle_height[axis(dx, 0), axis(dy, 1)].max(axis=1)
+        if cacheable:
+            order = keys.argsort()
+            self._sightlines = keys[order], result[order]
+        return result.reshape(len(a), len(b))
 
     @classmethod
     def from_arrays(cls, obstacle_grid, obstacle_height, cell_size, bounds):

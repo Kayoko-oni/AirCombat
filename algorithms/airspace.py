@@ -13,7 +13,7 @@ def length(points):
 
 
 class Airspace:
-    """One immutable floor snapshot per scene. A column is solid up to its roof."""
+    """Roof field with optional free bands for overhangs at configured heights."""
 
     def __init__(self, grid, surface=None, minimum=5., clearance=5., ceiling=350.):
         self.grid = grid
@@ -23,11 +23,13 @@ class Airspace:
         self.x0, self.y0 = grid.min_x, grid.min_y
         self.x1, self.y1 = grid.max_x, grid.max_y
         self.width, self.height = grid.width, grid.height
-        roofs = np.where(grid.obstacle_grid, grid.obstacle_height + clearance, minimum)
+        detailed = getattr(grid, "surface_heights", None)
+        roofs = (detailed + clearance if detailed is not None else
+                 np.where(grid.obstacle_grid, grid.obstacle_height + clearance, minimum))
         self.floors = np.maximum(minimum, roofs)
         # Terrain and obstacle grids have different origins. Include every
         # overlapping terrain cell, not just the sample at the column centre.
-        if surface is not None and surface.valid:
+        if detailed is None and surface is not None and surface.valid:
             for i, j in np.argwhere(surface.max_z > 0):
                 x = surface.min_x + i * surface.cell
                 y = surface.min_y + j * surface.cell
@@ -40,15 +42,52 @@ class Airspace:
                     np.maximum(patch, surface.max_z[i, j] + clearance, out=patch)
         self.rows = self.floors.tolist()
         self.layers = {}
+        self.passages = {}
+        self.bands = {}
+        for level, (bottom, top) in getattr(grid, "passage_layers", {}).items():
+            if not self.minimum <= level <= self.ceiling:
+                continue
+            low = np.maximum(bottom+clearance, self.minimum)
+            high = np.minimum(top-clearance, self.ceiling)
+            candidates = (low <= level) & (level <= high) & (self.floors > level)
+            # Do not open enclosed voids inside buildings. Enter from ordinary
+            # airspace at this height through a face, never just a corner.
+            open_air = self.floors <= level
+            while True:
+                adjacent = np.zeros_like(open_air)
+                adjacent[1:] |= open_air[:-1]
+                adjacent[:-1] |= open_air[1:]
+                adjacent[:, 1:] |= open_air[:, :-1]
+                adjacent[:, :-1] |= open_air[:, 1:]
+                add = candidates & adjacent & ~open_air
+                if not add.any():
+                    break
+                open_air |= add
+            keys = np.argwhere(candidates & open_air)
+            if len(keys):
+                self.passages[level] = open_air
+                for i, j in keys:
+                    self.bands.setdefault((i, j), []).append((low[i, j], high[i, j]))
+
+    def _in_passage(self, i, j, lo, hi):
+        return any(a <= lo+1e-7 and hi <= b+1e-7 for a, b in self.bands.get((i, j), ()))
 
     def project(self, point):
         x = min(self.x1, max(self.x0, float(point[0])))
         y = min(self.y1, max(self.y0, float(point[1])))
         i, j = self.grid.world_to_grid(x, y)
-        return x, y, max(self.rows[i][j], min(float(point[2]), self.ceiling))
+        z = min(float(point[2]), self.ceiling)
+        if self.bands and self._in_passage(i, j, z, z):
+            return x, y, z
+        return x, y, max(self.rows[i][j], z)
 
     def spans(self, a, b):
-        """DDA supercover. Yield entry/exit fractions and floor, including corner touches."""
+        """Entry/exit fractions and the top floor of each crossed cell."""
+        for lo, hi, i, j in self._cells(a, b):
+            yield lo, hi, self.rows[i][j]
+
+    def _cells(self, a, b):
+        """DDA supercover. Yield entry/exit fractions and indices including corner touches."""
         x, y = (a[0]-self.x0)/self.cell, (a[1]-self.y0)/self.cell
         dx, dy = (b[0]-a[0])/self.cell, (b[1]-a[1])/self.cell
         i, j = floor(x), floor(y)
@@ -59,11 +98,12 @@ class Airspace:
         t = 0.
         while 0 <= i < self.width and 0 <= j < self.height:
             stop = min(tx, ty, 1.)
-            yield t, stop, self.rows[i][j]
+            yield t, stop, i, j
             if stop >= 1. - 1e-12:
                 return
             if abs(tx - ty) < 1e-12:
-                yield stop, stop, max(self.rows[i+sx][j], self.rows[i][j+sy])
+                yield stop, stop, i+sx, j
+                yield stop, stop, i, j+sy
                 i, j = i+sx, j+sy
                 tx, ty = tx+ux, ty+uy
             elif tx < ty:
@@ -80,17 +120,21 @@ class Airspace:
                 and self.minimum-1e-7 <= b[2] <= self.ceiling):
             return False
         i, j = self.grid.world_to_grid(*b[:2])
-        if b[2]+1e-7 < self.rows[i][j]:
+        if b[2]+1e-7 < self.rows[i][j] and not self._in_passage(i, j, b[2], b[2]):
             return False
         dz = b[2]-a[2]
-        for lo, hi, z in self.spans(a, b):
-            if a[2] + dz*(lo if dz >= 0 else hi) + 1e-7 < z:
-                return False
+        for lo, hi, i, j in self._cells(a, b):
+            bottom = a[2]+dz*(lo if dz >= 0 else hi)
+            if bottom+1e-7 < self.rows[i][j]:
+                if not self.bands or not self._in_passage(i, j, bottom, a[2]+dz*(hi if dz >= 0 else lo)):
+                    return False
         return True
 
     def over(self, a, b):
         """Taut upper envelope in the vertical plane through a and b."""
         if max(a[2], b[2]) > self.ceiling:
+            return []
+        if self.bands and any(p[2] < self.floors[self.grid.world_to_grid(*p[:2])] for p in (a, b)):
             return []
         hull = [(0., a[2])]
         dz = b[2] - a[2]
@@ -106,7 +150,8 @@ class Airspace:
                 hull.pop()
             hull.append((t, z))
 
-        for lo, hi, z in self.spans(a, b):
+        for lo, hi, i, j in self._cells(a, b):
+            z = self.rows[i][j]
             if z > self.ceiling:
                 return []
             if z > a[2]+dz*(lo if dz >= 0 else hi)+1e-7:
@@ -118,37 +163,96 @@ class Airspace:
         return [a] + [(a[0]+t*(b[0]-a[0]), a[1]+t*(b[1]-a[1]), z)
                       for t, z in hull[1:-1]] + [b]
 
+    def _bypasses(self, a, b, profile, deadline):
+        """Try a short lateral offset near the highest obstruction.
+
+        Each leg gets a new vertical profile, so crossing lower roofs is allowed.
+        A single bend costs linear time even on fine grids and long routes.
+        """
+        span = dist(a[:2], b[:2])
+        if span < self.cell:
+            return
+        crest = max(profile[1:-1], key=lambda p: p[2])
+        t = min(.85, max(.15, dist(a[:2], crest[:2])/span))
+        x, y, z = (u+t*(v-u) for u, v in zip(a, b))
+        offset = max(self.cell*1.5, min(48., span*.09, (crest[2]-z)*.7))
+        dx, dy = offset*(b[1]-a[1])/span, offset*(a[0]-b[0])/span
+        for side in (1., -1.):
+            if perf_counter() >= deadline:
+                return
+            mid = self.project((x+side*dx, y+side*dy, z))
+            if mid[2] >= crest[2]:
+                continue
+            first = self.over(a, mid)
+            if first and perf_counter() < deadline:
+                second = self.over(mid, b)
+                if second:
+                    yield first + second[1:]
+
     def route(self, start, goal, deadline):
-        """Compare the direct vertical profile with a string-pulled horizontal detour."""
+        """Use the direct distance as a lower bound for spending time on alternatives."""
         a, b = self.project(start), self.project(goal)
         if max(a[2], b[2]) > self.ceiling:
             return []
-        best = self.over(a, b)
-        if len(best) == 2 or (best and length(best) <= dist(a, b)*1.015):
+        if self.passages and self.clear(a, b):
+            return [a, b]
+        under = self.passages and any(p[2] < self.floors[self.grid.world_to_grid(*p[:2])]
+                                      for p in (a, b))
+        best = [] if under else self.over(a, b)
+        direct = dist(a, b)
+        cost = length(best) if best else inf
+        for level in self.passages:
+            if cost <= direct*1.015 or perf_counter() >= deadline:
+                break
+            enter, leave = (*a[:2], level), (*b[:2], level)
+            if not (self.clear(a, enter) and self.clear(leave, b)):
+                continue
+            if self.clear(enter, leave):
+                candidate = [a, enter, leave, b]
+            else:
+                candidate = self._detour(a, b, level, deadline)
+            if candidate and length(candidate) < cost:
+                best, cost = candidate, length(candidate)
+        if under:
             return best
+        if len(best) == 2 or cost <= direct*1.015:
+            return best
+        if best and cost > direct*1.04 and perf_counter() < deadline:
+            for path in self._bypasses(a, b, best, deadline):
+                trial = length(path)
+                if trial < cost:
+                    best, cost = path, trial
+                    if cost <= direct*1.015:
+                        return best
         # Intermediate layers allow flight above low roofs and around high
         # ones. Only use them to find XY corridors, then solve Z independently.
         low = max(self.minimum, min(a[2], b[2]) // 5 * 5)
         peak = max((q[2] for q in best), default=self.ceiling)
         middle = min(self.ceiling, ceil(max(a[2], b[2], peak*.45)/5)*5)
-        for level in dict.fromkeys((middle, low)):
+        levels = [middle, low]
+        if cost > direct*1.08:
+            levels.insert(1, min(self.ceiling, ceil(peak*.75/5)*5))
+        for level in dict.fromkeys(levels):
             if perf_counter() >= deadline:
                 break
             candidate = self._detour(a, b, level, deadline)
-            if candidate and (not best or length(candidate) < length(best)):
-                best = candidate
-                if length(best) < dist(a, b)*1.015:
+            if candidate and length(candidate) < cost:
+                best, cost = candidate, length(candidate)
+                if cost <= direct*1.015:
                     break
         return best
 
     def _detour(self, a, b, level, deadline):
-        remaining = deadline - perf_counter()
         if level not in self.layers:
+            blocked = ~self.passages[level] if level in self.passages else self.floors > level
             self.layers[level] = SimpleNamespace(width=self.width, height=self.height,
-                                                  _occ_flat=(self.floors > level).tobytes())
+                                                  _occ_flat=blocked.tobytes())
         start_cell, end_cell = self.grid.world_to_grid(*a[:2]), self.grid.world_to_grid(*b[:2])
         layer = self.layers[level]
         if layer._occ_flat[start_cell[0]*self.height+start_cell[1]]:
+            return []
+        remaining = deadline - perf_counter()
+        if remaining <= 0:
             return []
         cells = _a_star_cells(start_cell, end_cell, layer, remaining, metric=True)
         if not cells or len(cells) < 3:
@@ -165,14 +269,18 @@ class Airspace:
         i = 0
         while i < len(via)-1:
             j = len(via)-1
-            while j > i+1 and not self.clear(via[i], via[j]):
-                if perf_counter() >= deadline:
-                    return []
+            while j > i and perf_counter() < deadline:
+                if self.clear(via[i], via[j]):
+                    break
                 j -= 1
-            if not self.clear(via[i], via[j]):
+            if j == i or perf_counter() >= deadline:
                 return []
             result.append(via[j])
             i = j
+        if level in self.passages:
+            if not self.clear(a, via[0]) or not self.clear(via[-1], b):
+                return []
+            return [a, *result, b]
         # Start with a linear height profile. Lift each leg over intermediate
         # roofs, then remove redundant bends whenever the direct chord is clear.
         total = sum(dist(p[:2], q[:2]) for p, q in zip(result, result[1:]))

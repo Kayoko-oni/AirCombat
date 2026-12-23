@@ -1405,11 +1405,12 @@ def _run_round(config, display):
             _bg_obj = None
     _surface = getattr(_bg_obj, "surface", None) if _bg_obj is not None else None
     # 旧二维模式在地形场景停用。高度场模式始终使用 active_grid 和地表。
-    _move_grid = None if _surface is not None else active_grid
+    layout_grid = getattr(_bg_obj, "layout_grid", None) or active_grid
+    _move_grid = None if _surface is not None else layout_grid
     _gmode = str((config.get("visual", {}) or {}).get("ground_mode", "plane") or "plane").lower()
     if _gmode != "plane" and _bg_obj is not None and getattr(_bg_obj, "has_ground", False):
         config.setdefault("visual", {})["ground_z"] = float(_bg_obj.ground_z)
-    _apply_scene_scale(config, active_grid, base_manager, surface=_surface)   # S8b-4f/6a
+    _apply_scene_scale(config, layout_grid, base_manager, surface=_surface)
     # S9b：非 plane 场景把基地/雷达抬到 ground_z（city 这类未启用 scale_auto 的场景）
     _gz_cfg = float((config.get("visual", {}) or {}).get("ground_z") or 0.0)
     if _gmode != "plane" and _gz_cfg > 0.0:
@@ -1456,7 +1457,7 @@ def _run_round(config, display):
     _DEFENSE_PATROL_RADIUS = float(_def_cfg.get("patrol_radius", 120.0) or 120.0)
     _DEFENSE_INTERCEPT_RADIUS = float(_def_cfg.get("local_intercept_radius", 250.0) or 250.0)
     # S5a：display 就绪后部署雷达（headless 时 map_grid=None）
-    init_radars(config, map_grid=active_grid,
+    init_radars(config, map_grid=layout_grid,
                 base_position=base_position, surface=_surface)
     if _surface is None:
         for _r in get_radars():   # S8b-4j：无地形时雷达抬到街道面
@@ -1591,24 +1592,27 @@ def _run_round(config, display):
                 break
 
             #9. 随机生成进攻无人机
+            existing = len(drones)
             spawn_timer += frame_time  #随机生成进攻方无人机
             if spawn_timer >= next_spawn_time:
                 spawn_timer = 0.0
                 next_spawn_time = random.uniform(spawn_min, spawn_max)
                 spawn_random_drone(
                     config, drones, base_position,
-                    map_grid=active_grid,
+                    map_grid=layout_grid,
                 )
 
             #10. 平衡防守方数量
             balance_defenders(
                 config, drones,
                 base_positions=[base_position],
-                map_grid=active_grid,
+                map_grid=layout_grid,
             )
 
-            #7.5 S8b-6a：防钻山——有地形时保证 z >= 地表 + 5（放在生成/补员之后，覆盖新机）
-            if _surface is not None and getattr(_surface, "valid", False):
+            if traffic is not None and len(drones) > existing:
+                traffic.place_new(drones[:existing], drones[existing:], _is_offensive)
+            # Only legacy flight needs the coarse terrain clamp.
+            if traffic is None and _surface is not None and getattr(_surface, "valid", False):
                 for drone in drones:          # 用 drones（含本帧新生成的），避免漏钳
                     if drone.destroyed:
                         continue
@@ -1624,6 +1628,7 @@ def _run_round(config, display):
             LOGGER.debug("Detected %d objects", len(detections))
             if display is not None:
                 try:
+                    display.navigation_stats = traffic.stats() if traffic is not None else {}
                     display.update(drones, detections, base_manager.get_health(), base_position)
                     if not display.is_open:
                         LOGGER.info("Visualization window closed, ending simulation.")
@@ -1667,8 +1672,7 @@ def _run_round(config, display):
                 time.sleep(.033)
     finally:
         if traffic is not None:
-            LOGGER.info("[Navigation] plans=%d deferred_frames=%d stops=%d",
-                        traffic.plans, traffic.deferred, traffic.stops)
+            LOGGER.info("[Navigation] %s", traffic.stats())
         LOGGER.info("[Avoid] blocked=%d detour=%d climb=%d",
                     _AVOID_STATS["blocked"], _AVOID_STATS["detour"], _AVOID_STATS["climb"])
         _print_drone_count_report()

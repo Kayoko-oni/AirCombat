@@ -252,7 +252,7 @@ class Strip:
         )
 
 
-def toolbar(rect, scale, hover, current, loading, paused, finished, failed, elapsed):
+def toolbar(rect, scale, hover, current, loading, paused, finished, failed, elapsed, replay=False):
     s = Strip(rect, scale, hover)
     w, y = s.w, s.h / 2
     full = w >= 880
@@ -278,6 +278,8 @@ def toolbar(rect, scale, hover, current, loading, paused, finished, failed, elap
         state = tr("切换失败", "Failed")
     elif loading:
         state = tr("载入中", "Loading")
+    elif replay:
+        state = tr("飞行回放", "Replay")
     elif finished:
         state = tr("已结束", "Ended")
     elif paused:
@@ -460,6 +462,6 @@ def sidebar(rect, scale, hover, data):
     s.text(w - margin, y + 71, f"{sites} / {data.radar_count}", 16, ink, NUMBERS, "r")
     if h - y > 124:
         s.icon("paths", margin + 8, y + 103, AMBER, 17)
-        s.text(margin + 25, y + 103, tr("CBS 路径", "CBS paths"), 14, SOFT)
+        s.text(margin + 25, y + 103, tr("参考航线", "Routes"), 14, SOFT)
         s.text(w - margin, y + 104, data.plans, 16, AMBER, NUMBERS, "r")
     return s

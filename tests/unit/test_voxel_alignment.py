@@ -65,5 +65,29 @@ class VoxelAlignmentTest(unittest.TestCase):
         print(f"[E2] |x|>500 或 |y|>500 的障碍格数 = {count} / {int(self.grid.sum())}")
 
 
+class FlightGridTest(unittest.TestCase):
+    def test_thin_deck_and_vertical_wall(self):
+        from time import perf_counter
+        from types import SimpleNamespace
+        from algorithms.airspace import Airspace
+        from utils.map_grid import MapGrid
+        from utils.obj_voxelizer import rasterize_roofs
+        mesh = SimpleNamespace(vertices=np.array([
+            [21., 1., 30.], [39., 1., 30.], [39., 39., 30.], [21., 39., 30.],
+            [30., 11., 0.], [30., 11., 30.], [30., 19., 30.]]),
+            triangles=np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6]]))
+        g = MapGrid([], bounds=(0., 0., 60., 40.), cell_size=5.)
+        layers = {15.: None}
+        g.surface_heights = rasterize_roofs(mesh, 5., (0., 0., 60., 40.), layers)
+        a, b = (5., 27., 15.), (55., 27., 15.)
+        self.assertFalse(Airspace(g).clear(a, b))
+        g.passage_layers = layers
+        space = Airspace(g)
+        self.assertEqual(space.route(a, b, perf_counter()+1.), [a, b])
+        self.assertFalse(space.clear((5., 15., 15.), (55., 15., 15.)))
+        self.assertFalse(space.clear((31., 27., 15.), (31., 27., 40.)))
+        self.assertFalse(space.clear((5., 27., 26.), (55., 27., 26.)))
+
+
 if __name__ == "__main__":
     unittest.main()

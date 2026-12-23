@@ -642,6 +642,48 @@ def _velocity_conflict(p, v, q, w, horizon, radius):
     return (x+t*u)**2 + (y+t*s)**2 + (z+t*r)**2 < radius**2
 
 
+def _velocity_options(v, cap, radius, horizon):
+    """Velocity primitives in increasing cost order, shared by both local solvers."""
+    from math import dist, hypot
+    x, y, z = v
+    norm = hypot(x, y)
+    u, w = (y/norm, -x/norm) if norm > 1e-6 else (1., 0.)
+    options = [v, (x*.65, y*.65, z*.65), (0., 0., 0.)]
+    for side in (1., -1.):
+        offset = side*min(cap*.6, 1.25*radius/horizon)
+        options.extend(((x+u*offset, y+w*offset, z), (x, y, z+offset)))
+    moves = []
+    for option in options:
+        scale = min(1., cap/max(1e-8, hypot(*option)))
+        vel = tuple(f*scale for f in option)
+        moves.append((dist(vel, v)**2, vel))
+    return sorted(moves, key=lambda pair: pair[0])
+
+
+def reserve_velocity_window(positions, preferred, caps, space, radius, horizon, deadline):
+    """Prioritized fallback. Reserve holds first so any partial plan is safe.
+
+    Each committed move clears both earlier trajectories and the remaining
+    start points. Keep a stable priority to avoid alternating at an intersection.
+    """
+    zero = (0., 0., 0.)
+    result = [zero] * len(positions)
+    for i, (p, v, cap) in enumerate(zip(positions, preferred, caps)):
+        if time.perf_counter() >= deadline:
+            break
+        for _, speed in _velocity_options(v, cap, radius, horizon):
+            if speed == zero:
+                break
+            if any(_velocity_conflict(p, speed, q, result[j], horizon, radius)
+                   for j, q in enumerate(positions) if i != j):
+                continue
+            end = tuple(a+b*horizon for a, b in zip(p, speed))
+            if space.clear(p, end):
+                result[i] = speed
+                break
+    return result
+
+
 def cbs_velocity_window(positions, preferred, caps, space, radius, horizon, deadline):
     """Bounded CBS over constant-velocity primitives for one local conflict group.
 
@@ -650,28 +692,18 @@ def cbs_velocity_window(positions, preferred, caps, space, radius, horizon, dead
     first solved node minimizes summed squared deviation over this finite menu.
     No claim of optimality outside this window. None means use local steering.
     """
-    from math import dist, hypot
     menus = []
     for p, v, cap in zip(positions, preferred, caps):
         if time.perf_counter() >= deadline:
             return None
-        x, y, z = v
-        norm = hypot(x, y)
-        u, w = (y/norm, -x/norm) if norm > 1e-6 else (1., 0.)
-        options = [v, (x*.65, y*.65, z*.65), (0., 0., 0.)]
-        for side in (1., -1.):
-            offset = side*min(cap*.6, 1.25*radius/horizon)
-            options.extend(((x+u*offset, y+w*offset, z), (x, y, z+offset)))
         menu = []
-        for option in options:
-            scale = min(1., cap/max(1e-8, hypot(*option)))
-            vel = tuple(f*scale for f in option)
+        for cost, vel in _velocity_options(v, cap, radius, horizon):
             end = tuple(a+b*horizon for a, b in zip(p, vel))
             if space.clear(p, end):
-                menu.append((dist(vel, v)**2, vel))
+                menu.append((cost, vel))
         if not menu:
             return None
-        menus.append(sorted(menu, key=lambda pair: pair[0]))
+        menus.append(menu)
 
     root = (0,)*len(menus)
     queue = [(sum(m[0][0] for m in menus), root)]

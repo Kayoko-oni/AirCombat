@@ -257,27 +257,31 @@ class ImprovedAuctionSolver:
     ) -> int:
         n = utility.shape[0]
         iterations = 0
+        unassigned = np.flatnonzero(task_of_agent == -1).tolist()
+        if not unassigned:
+            return 0
+        net_values = np.empty(n, dtype=utility.dtype)
         # utility 在本方法内只读，因此各行的均值在整个 phase 中是常量。
         # 提前算一次，避免内层循环每轮重复调用 np.mean。
         row_means = utility.mean(axis=1)
 
         for _ in range(self.config.max_iterations_per_phase):
             # 仅让当前未分配的智能体重新出价。
-            unassigned_agents = np.flatnonzero(task_of_agent == -1)
-            if unassigned_agents.size == 0:
+            if not unassigned:
                 break
 
-            for agent_idx in unassigned_agents:
+            displaced = []
+            for agent_idx in unassigned:
                 # 标准拍卖净值：效用减去当前价格。
-                net_values = utility[agent_idx] - prices
-                best_task = int(np.argmax(net_values))
+                np.subtract(utility[agent_idx], prices, out=net_values)
+                best_task = int(net_values.argmax())
                 best_value = float(net_values[best_task])
 
                 if n == 1:
                     second_best_value = best_value
                 else:
-                    # 用 partition 找次大值，通常比完整排序更快。
-                    second_best_value = float(np.partition(net_values, -2)[-2])
+                    net_values[best_task] = -np.inf
+                    second_best_value = float(net_values.max())
 
                 # regret 项会增强“明显更优”候选任务的出价强度。
                 regret = max(0.0, float(utility[agent_idx, best_task] - row_means[agent_idx]))
@@ -293,8 +297,11 @@ class ImprovedAuctionSolver:
                 if prev_owner != -1:
                     # 被抢占任务的原持有者变为未分配，下一轮继续竞价。
                     task_of_agent[prev_owner] = -1
+                    displaced.append(prev_owner)
 
                 iterations += 1
+            # Only displaced owners bid next. Keep the same order as flatnonzero.
+            unassigned = sorted(displaced)
 
         if np.any(task_of_agent == -1):
             raise RuntimeError(
@@ -310,25 +317,24 @@ class ImprovedAuctionSolver:
         max_rounds: int,
     ) -> None:
         n_tasks = task_to_agent.size
+        # Keep sequential swap decisions and tie order. Avoid two NumPy scalar
+        # conversions and four 2D array lookups in every inner iteration.
+        owners = task_to_agent.tolist()
+        scores = utility.tolist()
         for _ in range(max_rounds):
             improved = False
             for task_a in range(n_tasks - 1):
+                a = scores[owners[task_a]]
                 for task_b in range(task_a + 1, n_tasks):
-                    agent_a = int(task_to_agent[task_a])
-                    agent_b = int(task_to_agent[task_b])
-
-                    current = utility[agent_a, task_a] + utility[agent_b, task_b]
-                    swapped = utility[agent_a, task_b] + utility[agent_b, task_a]
-
-                    if swapped > current + 1e-12:
-                        task_to_agent[task_a], task_to_agent[task_b] = (
-                            task_to_agent[task_b],
-                            task_to_agent[task_a],
-                        )
+                    b = scores[owners[task_b]]
+                    if a[task_b]+b[task_a] > a[task_a]+b[task_b]+1e-12:
+                        owners[task_a], owners[task_b] = owners[task_b], owners[task_a]
+                        a = b
                         improved = True
 
             if not improved:
                 break
+        task_to_agent[:] = owners
 
 
 def greedy_assignment(
@@ -672,17 +678,25 @@ def _build_cma_enhanced_utility(
 
     links = _pairwise_distance_matrix(defender_positions, defender_positions,
                                       cfg.height_weight) <= 1.5*cfg.communication_range
-    responders = np.zeros_like(valid)
-    for col in range(n_att):
-        candidates = np.flatnonzero(valid[:, col]).tolist()
-        top = _select_top_k_proposers(distance_matrix[:, col], candidates, cfg.top_k_proposers)
-        connected = valid[:, col] & links[top].any(axis=0)
-        if not connected.any():
-            connected[top[0]] = True
-        responders[:, col] = connected & (feasibility[:, col] >= cfg.response_threshold)
-        if not responders[:, col].any():
-            responders[top[0], col] = True
-            feasibility[top[0], col] = 0.
+    k = min(n_def, max(1, cfg.top_k_proposers))
+    if valid.all() and k < n_def:
+        top = np.argpartition(distance_matrix, k-1, axis=0)[:k]
+        connected = links[top].any(axis=0).T
+        primary = top[0]
+    else:
+        connected = np.zeros_like(valid)
+        primary = np.empty(n_att, dtype=int)
+        for col in range(n_att):
+            candidates = np.flatnonzero(valid[:, col]).tolist()
+            top = _select_top_k_proposers(distance_matrix[:, col], candidates, k)
+            connected[:, col] = valid[:, col] & links[top].any(axis=0)
+            primary[col] = top[0]
+    missing = np.flatnonzero(~connected.any(axis=0))
+    connected[primary[missing], missing] = True
+    responders = connected & (feasibility >= cfg.response_threshold)
+    missing = np.flatnonzero(~responders.any(axis=0))
+    responders[primary[missing], missing] = True
+    feasibility[primary[missing], missing] = 0.
 
     # Masked column-wise softmax, same five features as _cma_attention_scores.
     defender_speed = np.clip(np.linalg.norm(defender_velocities, axis=1)/_MAX_SPEED_REF, 0., 1.)
@@ -926,7 +940,7 @@ def _ratio(value: float, max_value: float) -> float:
     """将值归一化到 [0, 1]，并处理零分母。"""
     if max_value <= 0:
         return 0.0
-    return float(np.clip(value / max_value, 0.0, 1.0))
+    return float(min(max(value / max_value, 0.), 1.))
 
 
 def _softmax(x: np.ndarray) -> np.ndarray:

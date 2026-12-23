@@ -183,3 +183,66 @@ class FlightTest(unittest.TestCase):
         b = rng.uniform(-25, 120, (39, 3))
         expected = [[g.max_height_along_line(x, y) for y in b] for x in a]
         np.testing.assert_array_equal(g.pairwise_max_height(a, b), expected)
+        g.obstacle_height.flags.writeable = False
+        for starts, ends in ((a, b), (a[::-1], b[2:]), (b, a)):
+            expected = [[g.max_height_along_line(x, y) for y in ends] for x in starts]
+            np.testing.assert_array_equal(g.pairwise_max_height(starts, ends), expected)
+
+    def test_dense_crossing_keeps_separation_and_makes_progress(self):
+        dt = 1/30
+        for count in (6, 12):
+            angles = np.arange(count)*2*np.pi/count
+            pos = np.c_[30*np.cos(angles), 30*np.sin(angles), np.full(count, 50.)]
+            goals = pos * (-1., -1., 1.)
+            fleet = [BaseDrone(str(i), "test", p.tolist(), max_speed=30.) for i, p in enumerate(pos)]
+            nav = Traffic(Airspace(MapGrid([])), dt, dict(conflict_budget_ms=50,
+                          acceleration=100., turn_rate_deg=180., climb_rate=22.))
+            for frame in range(150):
+                for drone, goal in zip(fleet, goals):
+                    nav.request(drone, goal, 0)
+                nav.step(frame*dt)
+                for i, drone in enumerate(fleet):
+                    for other in fleet[:i]:
+                        self.assertFalse(_velocity_conflict(drone.position, drone.velocity,
+                                         other.position, other.velocity, dt, 4.-1e-6))
+                for drone in fleet:
+                    nav.advance(drone, dt)
+            self.assertGreater(nav.reservations, 0)
+            self.assertTrue(all(dist(d.position, g) < .5 for d, g in zip(fleet, goals)))
+
+    def test_final_sweep_rechecks_after_a_stop(self):
+        from algorithms.traffic import _guard_steps
+        p = np.array([[0., 0., 25.], [6., 0., 25.], [12., 0., 25.]])
+        v = np.array([[5., 0., 0.], [5., 0., 0.], [-5., 0., 0.]])
+        _guard_steps(p, v, np.zeros(3), np.full(3, 5.), 1., 4.)
+        np.testing.assert_array_equal(v, np.zeros_like(v))
+
+    def test_repair_leg_at_wall_instead_of_stopping(self):
+        from algorithms.traffic import Route
+        nav = Traffic(wall(40., True), 1/30, {"climb_rate": 22.})
+        d = BaseDrone("fly", "test", [49.99, 55., 42.], [20., 0., 0.])
+        start = tuple(d.position)
+        goal = (90., 55., 52.)
+        nav.routes[id(d)] = Route([start, goal], goal, 0.)
+        nav.advance(d, nav.dt)
+        self.assertEqual((nav.rejoins, nav.stops), (1, 0))
+        self.assertGreater(d.velocity[2], 0.)
+        self.assertLessEqual(d.velocity[2], 22.+1e-8)
+        self.assertTrue(nav.space.clear(start, d.position))
+        self.assertEqual(d._cbs_path[-1], goal)
+
+    def test_spawn_projects_newcomers_only_and_spaces_teammates(self):
+        nav = Traffic(wall(40.), 1/30, {})
+        fleet = [BaseDrone(str(i), "test", [55., 55., 8.]) for i in range(3)]
+        fleet[0].position[2] = 45.
+        nav.place_new(fleet[:1], fleet[1:], lambda d: True)
+        self.assertEqual([d.position[2] for d in fleet], [45., 49., 53.])
+
+    def test_collision_sweep_keeps_input_order_and_threshold(self):
+        from Controller.collision_handler import detect_collisions
+        fleet = [BaseDrone(str(i), kind, [x, 0., 40.]) for i, (kind, x) in enumerate([
+            ("ScoutDrone", 8.), ("AttackDrone", 2.), ("ScoutDrone", -3.),
+            ("TankDrone", 0.), ("TankDrone", 1.)])]
+        fleet[-1].apply_damage(100.)
+        self.assertEqual([(a.name, b.name) for a, b in detect_collisions(fleet)],
+                         [("0", "1"), ("1", "2"), ("2", "3")])

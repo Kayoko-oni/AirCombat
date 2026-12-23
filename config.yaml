@@ -3,6 +3,7 @@ map:
   height: 1000
   center: [0, 0, 0]
   path_cell_size: 5.0       # 规划网格分辨率（米）
+  passage_altitudes: []     # 可选桥下通行高度（世界坐标米），仅开放连通且满足净空的区域
   # S2：地图归一化与净空（E3 + E1）
   z_offset: 0.0             # 模型底面相对世界 z=0 的偏移
   min_obstacle_height: 2.0  # 低于"地面 + 该净空"的体素视为空地
@@ -26,7 +27,7 @@ simulation:
   collision_min_distance: 8.0   # 异阵营无人机中心的三维距离小于此值时判碰撞（米）
   enable_trails: false       # 轨迹线每帧重建，长时间运行建议关闭
   # 0 表示无限运行时间，直到手动关闭程序
-  # TODO: 添加暂停/恢复控制和保存/加载状态
+  replay_seconds: 10        # 最近飞行回放时长（秒），0 关闭记录
 
   # 生成新进攻无人机的时间间隔（秒），仿真可通过调大这两个值实现小规模测试
   # 为了默认方便调试，默认间隔设置为较大值，减少场景密度
@@ -52,11 +53,16 @@ simulation:
 path_planning:
   # 高度场批量导航。关闭后使用原二维 CBS 与逐机避障，便于复现实验。
   height_aware: true
-  frame_budget_ms: 6.0       # 每帧路径搜索软预算，不包括执行和渲染
+  frame_budget_ms: 4.0       # 每帧路径搜索软预算，不包括执行和渲染
   route_budget_ms: 1.5       # 每次水平绕行候选搜索软预算
   refresh_seconds: 0.45      # 移动目标重规划最短间隔
   smoothing_seconds: 0.12    # 速度平滑时间常数
+  acceleration: 100.0       # 巡航加速度上限（米/秒²），紧急避障和末端制动优先
+  turn_rate_deg: 180.0      # 巡航转向角速度（度/秒）
+  climb_rate: 22.0          # 最大升降速度（米/秒），三项均可设 0 关闭对应限制
   separation: 4.0            # 同队近距离预测避让距离（米），0 关闭
+  conflict_horizon: 0.65     # 同队冲突预测窗口（秒）
+  conflict_budget_ms: 1.5   # 局部 CBS 和分批通行共享预算，最终间距复核始终执行
   # 路径重规划相关参数（可在调试时调整）
   replan_distance: 1.0      # 米，目标发生移动超过该距离触发重规划
   replan_cooldown: 0.5      # 秒，重规划的最小间隔
