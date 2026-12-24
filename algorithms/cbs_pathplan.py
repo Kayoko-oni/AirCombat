@@ -647,10 +647,14 @@ def _velocity_options(v, cap, radius, horizon):
     from math import dist, hypot
     x, y, z = v
     norm = hypot(x, y)
+    speed = hypot(norm, z)
+    if cap <= 0. or speed < 1e-8:
+        return [(0., (0., 0., 0.))]
     u, w = (y/norm, -x/norm) if norm > 1e-6 else (1., 0.)
     options = [v, (x*.65, y*.65, z*.65), (0., 0., 0.)]
     for side in (1., -1.):
-        offset = side*min(cap*.6, 1.25*radius/horizon)
+        # Do not turn a small terminal correction into a full sidestep.
+        offset = side*min(speed, cap*.6, 1.25*radius/horizon)
         options.extend(((x+u*offset, y+w*offset, z), (x, y, z+offset)))
     moves = []
     for option in options:
@@ -658,6 +662,76 @@ def _velocity_options(v, cap, radius, horizon):
         vel = tuple(f*scale for f in option)
         moves.append((dist(vel, v)**2, vel))
     return sorted(moves, key=lambda pair: pair[0])
+
+
+def crossing_schedule(positions, goals, caps, space, radius, dt, climb_rate, deadline):
+    """Reserve a synchronized bypass for a dense group of straight, intersecting legs.
+
+    All agents advance by the same fraction of a leg. Test the continuous
+    closest approach on every chord, including the last approach to the goals.
+    """
+    import numpy as np
+    if len(positions) < 2 or np.any(caps <= 0):
+        return None
+    i, j = np.triu_indices(len(positions), 1)
+    delta = goals-positions
+    start = positions[i]-positions[j]
+    finish = goals[i]-goals[j]
+    margin = radius+1e-5
+    gaps = np.minimum(np.einsum('ij,ij->i', start, start), np.einsum('ij,ij->i', finish, finish))
+    gap = gaps.min()
+    if gap < margin**2:
+        return None
+    # The initial width is the estimated offset needed at the midpoint.
+    side = np.column_stack((delta[:, 1], -delta[:, 0], np.zeros(len(delta))))
+    angle = np.linspace(0., np.pi, 13)[:, None, None]
+    base = positions + (.5-.5*np.cos(angle))*delta
+    narrow = .5*margin/np.sqrt(gap)+.015
+    offsets = [width*side for width in (narrow, -narrow, .5, .65)]
+    # Alternate nearby headings above and below the crossing. A wider
+    # gap within each layer allows a shorter lateral detour. Retain the
+    # flat alternatives when headroom or climb rate is insufficient.
+    if narrow > .15 and len(positions) >= 10:
+        layers = min(4, max(2, round(len(positions)/8)))
+        order = np.argsort(np.arctan2(delta[:, 1], delta[:, 0]))
+        level = np.empty(len(order), dtype=int)
+        level[order] = np.arange(len(order)) % layers
+        within = gaps[level[i] == level[j]].min()
+        offset = (.5*margin/np.sqrt(within)+.015)*side
+        offset[:, 2] = (level-.5*(layers-1))*margin*1.08
+        # Peak vertical speed on z = 4*t*(1-t)*offset is bounded by four
+        # times the offset divided by flight time at constant forward speed.
+        duration = np.linalg.norm(delta, axis=1)/caps
+        can_climb = not climb_rate or np.all(4*abs(offset[:, 2]) <= duration*climb_rate)
+        if can_climb and np.linalg.norm(offset) < np.linalg.norm(offsets[0]):
+            offsets.insert(0, offset)
+    # With tight starting gaps, separate earlier and merge later. Otherwise
+    # the parabolic profile shortens the bypass and reduces entry yaw.
+    arc = np.sin(angle)
+    if gap >= (1.2*margin)**2:
+        arc *= arc
+    for offset in offsets:
+        if time.perf_counter() >= deadline:
+            return None
+        points = base+arc*offset
+        points[-1] = goals
+        rel = points[:, i]-points[:, j]
+        v = np.diff(rel, axis=0)
+        p = rel[:-1]
+        t = np.clip(-np.einsum('kij,kij->ki', p, v) /
+                    np.maximum(1e-12, np.einsum('kij,kij->ki', v, v)), 0., 1.)
+        d = p + t[:, :, None]*v
+        if np.any(np.einsum('kij,kij->ki', d, d) < margin**2):
+            continue
+        if not space.clear_batch(points, deadline):
+            continue
+        legs = np.diff(points, axis=0)
+        seconds = np.linalg.norm(legs, axis=2)/caps
+        if climb_rate:
+            seconds = np.maximum(seconds, np.abs(legs[:, :, 2])/climb_rate)
+        ticks = np.maximum(1, np.ceil(seconds.max(axis=1)/dt).astype(int))
+        return points[1:], ticks
+    return None
 
 
 def reserve_velocity_window(positions, preferred, caps, space, radius, horizon, deadline):

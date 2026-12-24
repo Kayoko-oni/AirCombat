@@ -5,7 +5,8 @@ from time import perf_counter
 
 import numpy as np
 
-from algorithms.cbs_pathplan import cbs_velocity_window, reserve_velocity_window
+from algorithms.airspace import length
+from algorithms.cbs_pathplan import cbs_velocity_window, crossing_schedule, reserve_velocity_window
 
 
 @dataclass
@@ -14,6 +15,7 @@ class Route:
     goal: tuple
     updated: float
     index: int = 1
+    repairs: int = 0
 
 
 def _nearby_pairs(positions, teams, reach):
@@ -49,33 +51,12 @@ def _release_holds(positions, speeds, caps, horizon, space):
     return None
 
 
-def steer_traffic(positions, velocities, teams, separation, horizon, space, caps,
-                  budget=.0015, stats=None, goals=None):
-    """Resolve predicted same-team conflicts within a shared wall-clock budget."""
-    if len(positions) < 2 or separation <= 0:
-        return
-    i, j = _nearby_pairs(positions, teams, separation + 2*horizon*caps.max())
-    if not len(i):
-        return
-    p = positions[i] - positions[j]
-    v = velocities[i] - velocities[j]
-    t = np.clip(-np.einsum('ij,ij->i', p, v) /
-                np.maximum(1e-8, np.einsum('ij,ij->i', v, v)), 0., horizon)
-    closest = p + t[:, None]*v
-    distance = np.linalg.norm(closest, axis=1)
-    near = distance < separation
-    if not near.any():
-        return
-    # Split the predicted conflict graph, processing imminent encounters first.
-    deadline = perf_counter() + budget
+def _groups(i, j):
     neighbours = {}
-    pairs = np.flatnonzero(near)
-    for k in pairs[np.argsort(t[pairs], kind="stable")]:
-        a, b = int(i[k]), int(j[k])
+    for a, b in zip(i.tolist(), j.tolist()):
         neighbours.setdefault(a, set()).add(b)
         neighbours.setdefault(b, set()).add(a)
-    solved = np.zeros(len(positions), dtype=bool)
-    while neighbours and perf_counter() < deadline:
+    while neighbours:
         stack = [next(iter(neighbours))]
         group = set()
         while stack:
@@ -83,7 +64,42 @@ def steer_traffic(positions, velocities, teams, separation, horizon, space, caps
             if item not in group:
                 group.add(item)
                 stack.extend(neighbours.pop(item))
-        ids = sorted(group)
+        yield sorted(group)
+
+
+def _approach(p, v, horizon):
+    """Time and relative position at closest approach within the prediction window."""
+    t = np.clip(-np.einsum('ij,ij->i', p, v) /
+                np.maximum(1e-12, np.einsum('ij,ij->i', v, v)), 0., horizon)
+    return t, p+t[:, None]*v
+
+
+def steer_traffic(positions, velocities, teams, separation, horizon, space, caps,
+                  budget=.0015, stats=None, goals=None, coordinated=None):
+    """Resolve predicted same-team conflicts within a shared wall-clock budget."""
+    if len(positions) < 2 or separation <= 0:
+        return
+    i, j = _nearby_pairs(positions, teams, separation + 2*horizon*caps.max())
+    if coordinated is not None:
+        keep = (coordinated[i] == 0) | (coordinated[i] != coordinated[j])
+        i, j = i[keep], j[keep]
+    if not len(i):
+        return
+    p = positions[i] - positions[j]
+    v = velocities[i] - velocities[j]
+    t, closest = _approach(p, v, horizon)
+    distance = np.linalg.norm(closest, axis=1)
+    near = distance < separation
+    if not near.any():
+        return
+    # Split the predicted conflict graph, processing imminent encounters first.
+    deadline = perf_counter() + budget
+    pairs = np.flatnonzero(near)
+    pairs = pairs[np.argsort(t[pairs], kind="stable")]
+    solved = np.zeros(len(positions), dtype=bool)
+    for ids in _groups(i[pairs], j[pairs]):
+        if perf_counter() >= deadline:
+            break
         xyz = positions[ids].tolist()
         if any(dist(x, y) < separation for k, x in enumerate(xyz) for y in xyz[:k]):
             continue
@@ -133,8 +149,8 @@ def steer_traffic(positions, velocities, teams, separation, horizon, space, caps
 def _guard_steps(pos, speed, teams, caps, dt, separation):
     """Recheck actual commands across groups, including capped and retried moves.
 
-    Stop both parties to each remaining unsafe step. A stop can affect a third
-    aircraft, so repeat until no new stop is required. Only velocities go to zero.
+    First shorten closing steps. Every new endpoint remains on a swept leg.
+    If another pair is affected, stop both parties and recheck until stable.
     """
     if separation <= 0 or len(pos) < 2:
         return 0
@@ -144,14 +160,33 @@ def _guard_steps(pos, speed, teams, caps, dt, separation):
     p = pos[i]-pos[j]
     limit = np.minimum(np.einsum("ij,ij->i", p, p), separation**2) - 1e-9
     stopped = 0
+    braking = True
     while True:
         v = speed[i]-speed[j]
-        t = np.clip(-np.einsum("ij,ij->i", p, v) /
-                    np.maximum(1e-12, np.einsum("ij,ij->i", v, v)), 0., dt)
-        delta = p+t[:, None]*v
+        _, delta = _approach(p, v, dt)
         unsafe = np.einsum("ij,ij->i", delta, delta) < limit
         if not unsafe.any():
             return stopped
+        if braking:
+            braking = False
+            # Allocate the spare radial distance only to closing aircraft.
+            # A leader moving away can keep flying even if a follower brakes.
+            left, right = i[unsafe], j[unsafe]
+            axis = p[unsafe]
+            gap = np.linalg.norm(axis, axis=1)
+            # Keep a small margin so rounding does not put the group inside
+            # the separation radius at the start of the next CBS window.
+            room = gap*np.maximum(0., gap-separation-1e-7)/dt
+            a = -np.einsum("ij,ij->i", axis, speed[left])
+            b = np.einsum("ij,ij->i", axis, speed[right])
+            fraction = (room-np.minimum(0., a)-np.minimum(0., b)) / np.maximum(
+                1e-12, np.maximum(0., a)+np.maximum(0., b))
+            scale = np.ones(len(pos))
+            np.minimum.at(scale, left, np.where(a > 0., fraction, 1.))
+            np.minimum.at(scale, right, np.where(b > 0., fraction, 1.))
+            speed *= scale[:, None]
+            stopped += int((scale == 0.).sum())
+            continue
         hold = np.unique(np.r_[i[unsafe], j[unsafe]])
         speed[hold] = 0.
         stopped += len(hold)
@@ -168,6 +203,7 @@ class Traffic:
         self.horizon = max(dt, config.get("conflict_horizon", .65))
         self.conflict_budget = max(0., config.get("conflict_budget_ms", 1.5)/1000)
         self.cbs_groups = self.reservations = self.holds = self.rejoins = 0
+        self.crossings = []
         self.commands = {}
         self.blend = min(1., dt/max(dt, config.get("smoothing_seconds", .12)))
         self.turn_step = np.deg2rad(max(0., config.get("turn_rate_deg", 0.)))*dt
@@ -177,11 +213,12 @@ class Traffic:
         self.requests = []
         self.tracks = {}
         self.plans = 0
+        self.reused = 0
         self.deferred = 0
         self.stops = 0
 
     def stats(self):
-        return dict(plans=self.plans, deferred=self.deferred, stops=self.stops, rejoins=self.rejoins,
+        return dict(plans=self.plans, reused=self.reused, deferred=self.deferred, stops=self.stops, rejoins=self.rejoins,
                     cbs_groups=self.cbs_groups, reservations=self.reservations, holds=self.holds)
 
     def place_new(self, existing, newcomers, team_of):
@@ -237,8 +274,6 @@ class Traffic:
         if r <= 0:
             return
         local = np.flatnonzero(terminal & (distance < 2*r))
-        if len(local) < 2:
-            return
         owners = []
         for i in local[np.argsort(distance[local], kind="stable")]:
             if drift[i] @ drift[i] > 1.:
@@ -248,7 +283,7 @@ class Traffic:
                 caps[i] = 0.
             else:
                 owners.append(i)
-                if distance[i] < .15:
+                if distance[i] < .05:
                     velocity[i] = 0.
                     caps[i] = 0.
 
@@ -281,10 +316,74 @@ class Traffic:
                 return chord
         return points[k]
 
+    def _retarget(self, route, pos, goal, speed):
+        """Keep verified bends for small endpoint motion, with periodic full refresh."""
+        if (route is None or route.repairs >= 2 or route.index >= len(route.points)-1
+                or dist(route.goal, goal) > max(2*self.space.cell, speed*self.cooldown)):
+            return None
+        bends = route.points[route.index:-1]
+        if not self.space.clear(pos, bends[0]):
+            return None
+        if len(bends) > 1 and self.space.clear(bends[-2], goal):
+            bends.pop()
+        elif not self.space.clear(bends[-1], goal):
+            return None
+        # Unchanged interior legs were already swept on this static map.
+        path = [pos, *bends, goal]
+        return path if length(path) <= 1.10*dist(pos, goal) else None
+
+    def _coordinate(self, batch, pos, goals, desired, velocity, teams, caps, eligible, deadline):
+        """Retain a coordinated turn only while every participant stays on course."""
+        groups = np.zeros(len(pos), dtype=int)
+        live = []
+        keys = [(id(d), team, d.max_speed) for d, _, team, _ in batch]
+        destinations = np.asarray(goals)
+
+        def apply(ids, members, ends, ticks):
+            command = (ends[0]-pos[ids])/(ticks[0]*self.dt)
+            velocity[ids] = command
+            groups[ids] = ids[0]+1
+            ticks[0] -= 1
+            if not ticks[0]:
+                ends, ticks = ends[1:], ticks[1:]
+            if len(ticks):
+                live.append((members, pos[ids]+command*self.dt, ends, ticks))
+
+        if self.crossings:
+            index = {k: i for i, k in enumerate(keys)}
+            for members, expected, ends, ticks in self.crossings:
+                ids = [index.get(k, -1) for k in members]
+                if (-1 not in ids and eligible[ids].all() and np.array_equal(destinations[ids], ends[-1])
+                        and np.max(np.abs(pos[ids]-expected)) < 1e-6):
+                    apply(ids, members, ends, ticks)
+        self.crossings = live
+        free = np.flatnonzero(eligible & (groups == 0))
+        if len(free) >= 6 and perf_counter() < deadline:
+            horizon = 2*self.horizon
+            a, b = _nearby_pairs(pos[free], teams[free], self.separation+2*horizon*caps.max())
+            i, j = free[a], free[b]
+            p = pos[i]-pos[j]
+            v = desired[i]-desired[j]
+            _, d = _approach(p, v, horizon)
+            near = np.einsum('ij,ij->i', d, d) < self.separation**2
+            if near.sum() >= 5:
+                for ids in _groups(i[near], j[near]):
+                    if perf_counter() >= deadline:
+                        break
+                    if len(ids) < 6:
+                        continue
+                    plan = crossing_schedule(pos[ids], destinations[ids], caps[ids], self.space,
+                                             self.separation, self.dt, self.climb_rate, deadline)
+                    if plan is not None:
+                        apply(ids, [keys[k] for k in ids], *plan)
+                        self.reservations += 1
+        return groups if groups.any() else None
+
     def step(self, now):
         self.commands.clear()
         batch, self.requests = self.requests, []
         if not batch:
+            self.crossings.clear()
             self.routes.clear()
             self.tracks.clear()
             return
@@ -306,17 +405,24 @@ class Traffic:
             teams.append(team)
             key = id(drone)
             route = self.routes.get(key)
+            if team == 0 and route is not None and goals[-1] != route.goal:
+                # A new fixed destination invalidates its old route immediately.
+                route = None
+                drone._cbs_path = drone._cbs_goal = None
             if team == 1:
                 # Sample the live endpoint independently of the expensive route refresh.
                 end = goals[-1]
                 previous = self.tracks.get(key)
-                tracks[key] = (target, end, now)
                 changed = previous is None or previous[0] is not target or now < previous[2]
+                tracks[key] = (target, end, now)
                 if not changed:
                     elapsed = now-previous[2]
                     travel = dist(previous[1], end)
                     if 0 < elapsed <= 2*self.dt and travel <= elapsed*drone.max_speed*1.25:
-                        drift[idx] = [(b-a)/elapsed for a, b in zip(previous[1], end)]
+                        # A reported stop can precede the first stationary position sample.
+                        reported = getattr(target, "velocity", None)
+                        if travel and (reported is None or dist(pos, end) >= 2. or any(reported)):
+                            drift[idx] = [(b-a)/elapsed for a, b in zip(previous[1], end)]
                     elif travel > max(space.cell, 2*drone.max_speed*self.dt):
                         changed = True
                 if changed and target is not None:
@@ -355,9 +461,16 @@ class Traffic:
             # Reserve time for the rest of this frame's queue. Even with no
             # search time left, route() can compute its vertical profile.
             allowance = min(self.per_route, (deadline-start)/(len(pending)-order))
-            path = space.route(positions[idx], goals[idx], start+allowance)
-            self.plans += 1
-            self.routes[id(drone)] = Route(path, goals[idx], now)
+            old = self.routes.get(id(drone))
+            path = self._retarget(old, positions[idx], goals[idx], speeds[idx])
+            if path is None:
+                path = space.route(positions[idx], goals[idx], start+allowance)
+                self.plans += 1
+                repairs = 0
+            else:
+                repairs = old.repairs+1
+                self.reused += 1
+            self.routes[id(drone)] = Route(path, goals[idx], now, repairs=repairs)
             drone._cbs_path = path
             drone._cbs_goal = path[-1] if path else None
 
@@ -379,11 +492,15 @@ class Traffic:
         # For constant target velocity the uncapped error becomes (1-gain*dt)*error.
         pursuit = np.asarray(tracking)
         relative = delta*gain[:, None] + drift
-        near = pursuit & (distance <= (caps + np.linalg.norm(drift, axis=1))/gain)
+        target_speed = np.linalg.norm(drift, axis=1)
+        near = pursuit & (distance <= (caps + target_speed)/gain)
         desired[near] = relative[near]
         prev = np.asarray([d.velocity for d, _, _, _ in batch], dtype=float)
-        # Discard momentum pointing away from a newly selected endpoint.
-        moving_away = pursuit & (np.einsum("ij,ij->i", prev, delta) < 0.)
+        # Filter small corrections when following stop-and-go traffic. Keep
+        # immediate braking for fast approaches and abrupt target changes.
+        slow = near & (distance < 2.) & (target_speed < .35*caps)
+        slow &= np.einsum("ij,ij->i", prev, prev) < (.35*caps)**2
+        moving_away = pursuit & (~slow | (target_speed == 0.)) & (np.einsum("ij,ij->i", prev, delta) < 0.)
         prev[moving_away] = 0.
         velocity = prev + self.blend*(desired-prev)
         # Brake near endpoints, even when the previous command was at full speed.
@@ -391,13 +508,37 @@ class Traffic:
         close |= near
         # Preserve room for a local sidestep and immediate recovery from a hold.
         self._cruise(prev, velocity, (distance > caps*self.horizon) & ~close)
-        velocity[close] = desired[close]
+        brake = close & ~slow
+        velocity[brake] = desired[brake]
+        if slow.any():
+            # Smoothing must not carry a follower past the predicted endpoint.
+            # Bound relative travel to half the remaining error in this tick.
+            correction = velocity[slow]-drift[slow]
+            travel = np.linalg.norm(correction, axis=1)*self.dt
+            ratio = np.minimum(1., .5*distance[slow]/np.maximum(1e-9, travel))
+            velocity[slow] = drift[slow]+ratio[:, None]*correction
+            caps[slow] = np.minimum(caps[slow], np.linalg.norm(velocity[slow], axis=1))
         velocity *= np.minimum(1., caps/np.maximum(np.linalg.norm(velocity, axis=1), 1e-9))[:, None]
+        if self.climb_rate:
+            velocity *= np.minimum(1., self.climb_rate/np.maximum(np.abs(velocity[:, 2]), 1e-9))[:, None]
         teams = np.asarray(teams)
-        self._settle(velocity, teams, goals, np.asarray([a == b for a, b in zip(aims, goals)]),
-                     drift, distance, caps)
+        direct = np.asarray([a == b for a, b in zip(aims, goals)])
+        self._settle(velocity, teams, goals, direct, drift, distance, caps)
+        budget, coordinated = self.conflict_budget, None
+        # Only short legs to distinct stationary goals can use a synchronized turn.
+        # Avoid a second conflict graph for flights to a common base.
+        if budget and self.separation and len(batch) >= 6:
+            eligible = direct & (caps > 0.) & (distance <= 4*self.horizon*caps)
+            eligible &= np.asarray([item[3] is None for item in batch])
+            if self.crossings or len({goals[k] for k in np.flatnonzero(eligible)}) >= 6:
+                deadline = perf_counter()+budget
+                coordinated = self._coordinate(batch, pos, goals, desired, velocity, teams,
+                                               caps, eligible, deadline)
+                budget = max(0., deadline-perf_counter())
+        else:
+            self.crossings.clear()
         steer_traffic(pos, velocity, teams, self.separation, self.horizon, space, caps,
-                      self.conflict_budget, self, goals)
+                      budget, self, goals, coordinated)
         velocity *= np.minimum(1., caps/np.maximum(np.linalg.norm(velocity, axis=1), 1e-9))[:, None]
         for i, (drone, _, _, _) in enumerate(batch):
             velocity[i] = self._static_step(drone, positions[i], velocity[i].tolist(), self.dt)

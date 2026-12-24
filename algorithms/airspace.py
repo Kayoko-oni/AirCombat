@@ -1,5 +1,5 @@
 """Height-field navigation. Positions and path lengths are in world metres."""
-from math import ceil, dist, floor, inf
+from math import ceil, dist, floor, inf, isfinite
 from time import perf_counter
 from types import SimpleNamespace
 
@@ -12,10 +12,44 @@ def length(points):
     return sum(map(dist, points, points[1:]))
 
 
+def _expand(field, cell, radius, *, underside=False):
+    """Extremum over all cells a circular footprint can touch anywhere in a cell.
+
+    Use the shortest distance between the two squares, not centre distance.
+    Compute once for the fleet, outside the per-frame sweep.
+    """
+    if not radius:
+        return field
+    combine = np.minimum if underside else np.maximum
+    out = field.copy()
+    w, h = field.shape
+    steps = floor(radius/cell)+1
+    for x in range(-min(w-1, steps), min(w-1, steps)+1):
+        for y in range(-min(h-1, steps), min(h-1, steps)+1):
+            if not (x or y) or max(0, abs(x)-1)**2 + max(0, abs(y)-1)**2 > (radius/cell)**2:
+                continue
+            target = out[max(0, x):min(w, w+x), max(0, y):min(h, h+y)]
+            source = field[max(0, -x):min(w, w-x), max(0, -y):min(h, h-y)]
+            combine(target, source, out=target)
+    return out
+
+
 class Airspace:
     """Roof field with optional free bands for overhangs at configured heights."""
 
-    def __init__(self, grid, surface=None, minimum=5., clearance=5., ceiling=350.):
+    @classmethod
+    def for_fleet(cls, grid, surface, minimum, nav):
+        return cls(grid, surface, minimum, float(nav.get("climb_clearance", 5.)),
+                   body_radius=float(nav.get("body_radius", 0.)),
+                   half_height=float(nav.get("body_half_height", 0.)))
+
+    def __init__(self, grid, surface=None, minimum=5., clearance=5., ceiling=350.,
+                 *, body_radius=0., half_height=0.):
+        if not all(isfinite(x) and x >= 0 for x in (body_radius, half_height, clearance)):
+            raise ValueError("aircraft dimensions and clearance must be finite and nonnegative")
+        self.body_radius = body_radius
+        self.half_height = half_height
+        clearance = max(clearance, half_height)
         self.grid = grid
         self.minimum = float(minimum)
         self.ceiling = float(ceiling)
@@ -40,6 +74,8 @@ class Airspace:
                 if a <= c and b <= d:
                     patch = self.floors[a:c+1, b:d+1]
                     np.maximum(patch, surface.max_z[i, j] + clearance, out=patch)
+        self.floors = _expand(self.floors, self.cell, body_radius)
+        self.peak = float(self.floors.max())
         self.rows = self.floors.tolist()
         self.layers = {}
         self.passages = {}
@@ -47,8 +83,8 @@ class Airspace:
         for level, (bottom, top) in getattr(grid, "passage_layers", {}).items():
             if not self.minimum <= level <= self.ceiling:
                 continue
-            low = np.maximum(bottom+clearance, self.minimum)
-            high = np.minimum(top-clearance, self.ceiling)
+            low = np.maximum(_expand(bottom, self.cell, body_radius)+clearance, self.minimum)
+            high = np.minimum(_expand(top, self.cell, body_radius, underside=True)-clearance, self.ceiling)
             candidates = (low <= level) & (level <= high) & (self.floors > level)
             # Do not open enclosed voids inside buildings. Enter from ordinary
             # airspace at this height through a face, never just a corner.
@@ -112,6 +148,20 @@ class Airspace:
                 j, ty = j+sy, ty+uy
             t = stop
 
+    def clear_batch(self, points, deadline=inf):
+        """Accept an unobstructed bounding box at once, otherwise sweep the legs."""
+        x, y, z = points.min(axis=(0, 1))
+        u, v, w = points.max(axis=(0, 1))
+        if x < self.x0 or u > self.x1 or y < self.y0 or v > self.y1 or w > self.ceiling:
+            return False
+        i, j = self.grid.world_to_grid(x, y)
+        k, l = self.grid.world_to_grid(u, v)
+        if z >= self.floors[i:k+1, j:l+1].max():
+            return True
+        paths = points.tolist()
+        return all(perf_counter() < deadline and self.clear(a, b) for left, right in zip(paths, paths[1:])
+                   for a, b in zip(left, right))
+
     def clear(self, a, b):
         if not (self.x0 <= a[0] <= self.x1 and self.y0 <= a[1] <= self.y1
                 and self.minimum-1e-7 <= a[2] <= self.ceiling):
@@ -119,7 +169,14 @@ class Airspace:
         if not (self.x0 <= b[0] <= self.x1 and self.y0 <= b[1] <= self.y1
                 and self.minimum-1e-7 <= b[2] <= self.ceiling):
             return False
-        i, j = self.grid.world_to_grid(*b[:2])
+        # Most per-frame sweeps remain inside one cell. The bounds above
+        # guarantee nonnegative grid coordinates for both endpoints.
+        if min(a[2], b[2]) >= self.peak:
+            return True
+        i, j = int((b[0]-self.x0)/self.cell), int((b[1]-self.y0)/self.cell)
+        if (i == int((a[0]-self.x0)/self.cell) and j == int((a[1]-self.y0)/self.cell)
+                and min(a[2], b[2])+1e-7 >= self.rows[i][j]):
+            return True
         if b[2]+1e-7 < self.rows[i][j] and not self._in_passage(i, j, b[2], b[2]):
             return False
         dz = b[2]-a[2]
@@ -134,6 +191,8 @@ class Airspace:
         """Taut upper envelope in the vertical plane through a and b."""
         if max(a[2], b[2]) > self.ceiling:
             return []
+        if min(a[2], b[2]) >= self.peak:
+            return [a, b]
         if self.bands and any(p[2] < self.floors[self.grid.world_to_grid(*p[:2])] for p in (a, b)):
             return []
         hull = [(0., a[2])]
@@ -157,8 +216,13 @@ class Airspace:
             if z > a[2]+dz*(lo if dz >= 0 else hi)+1e-7:
                 # Small vertical allowance for continuous tracking near a crest.
                 top = min(z+0.6, self.ceiling)
-                push(lo, top)
-                push(hi, top)
+                # The footprint often spans a whole row of identical roofs.
+                # Extending a horizontal hull edge needs no further slope tests.
+                if len(hull) > 1 and hull[-1][1] == hull[-2][1] == top:
+                    hull[-1] = (hi, top)
+                else:
+                    push(lo, top)
+                    push(hi, top)
         push(1., b[2])
         return [a] + [(a[0]+t*(b[0]-a[0]), a[1]+t*(b[1]-a[1]), z)
                       for t, z in hull[1:-1]] + [b]

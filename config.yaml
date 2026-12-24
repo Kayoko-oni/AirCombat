@@ -53,6 +53,9 @@ simulation:
 path_planning:
   # 高度场批量导航。关闭后使用原二维 CBS 与逐机避障，便于复现实验。
   height_aware: true
+  # 全机队共用的地形避障圆柱包络（米），包含旋翼及任意偏航角，独立于机间距。
+  body_radius: 8.5
+  body_half_height: 1.5
   frame_budget_ms: 4.0       # 每帧路径搜索软预算，不包括执行和渲染
   route_budget_ms: 1.5       # 每次水平绕行候选搜索软预算
   refresh_seconds: 0.45      # 移动目标重规划最短间隔

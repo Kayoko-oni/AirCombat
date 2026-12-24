@@ -87,6 +87,10 @@ class FlightGridTest(unittest.TestCase):
         self.assertFalse(space.clear((5., 15., 15.), (55., 15., 15.)))
         self.assertFalse(space.clear((31., 27., 15.), (31., 27., 40.)))
         self.assertFalse(space.clear((5., 27., 26.), (55., 27., 26.)))
+        fleet = Airspace(g, body_radius=8.5, half_height=1.5)
+        self.assertFalse(fleet.clear(a, b))  # A rotor can reach the side wall.
+        self.assertTrue(fleet.clear((5., 37., 15.), (55., 37., 15.)))
+        self.assertFalse(fleet.clear((5., 37., 26.), (55., 37., 26.)))
 
 
 if __name__ == "__main__":

@@ -21,12 +21,18 @@ from drones.factory import create_attack_drone, create_scout_drone
 from utils.background_loader import load_background
 
 
-def check_mesh(mesh, segments):
-    """Check actual movement against rendered triangles, outside benchmark timing."""
+def check_mesh(mesh, segments, body_radius=0., half_height=0.):
+    """Check rendered triangles independently of the planner, outside frame timing."""
     import open3d as o3d
+    # Stretch Z so a sphere bounding the rotor cylinder also fits above low
+    # roofs. Scaling mesh and rays equally preserves the hit fraction.
+    scale = max(1., .4*body_radius/half_height) if half_height else 1.
+    radius = math.hypot(body_radius, half_height*scale)
+    model = o3d.t.geometry.TriangleMesh.from_legacy(mesh)
+    model.vertex.positions.numpy()[:, 2] *= scale
     scene = o3d.t.geometry.RaycastingScene()
-    scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(mesh))
-    count = hits = 0
+    scene.add_triangles(model)
+    count = hits = warnings = 0
     for k in range(0, len(segments), 16384):
         block = np.asarray(segments[k:k+16384])
         direction = block[:, 1]-block[:, 0]
@@ -34,11 +40,20 @@ def check_mesh(mesh, segments):
         keep = length > .002
         if not keep.any():
             continue
-        rays = np.ascontiguousarray(np.c_[block[keep, 0], direction[keep]], np.float32)
+        start = block[keep, 0] * (1., 1., scale)
+        delta = direction[keep] * (1., 1., scale)
+        rays = np.ascontiguousarray(np.c_[start, delta], np.float32)
         along = scene.cast_rays(o3d.core.Tensor(rays))["t_hit"].numpy()*length[keep]
         hits += int(((along > .001) & (along < length[keep]-.001)).sum())
         count += len(along)
-    return dict(checked_segments=count, mesh_intersections=hits)
+        if radius:
+            # Every point along a step lies within a quarter step of a sample.
+            # A warning means we cannot exclude contact, not a proven collision.
+            samples = np.stack((start, start+.5*delta, start+delta), axis=1)
+            distances = scene.compute_distance(o3d.core.Tensor(samples.astype(np.float32))).numpy()
+            lower = distances.min(axis=1)-.25*np.linalg.norm(delta, axis=1)
+            warnings += int((lower <= radius+1e-4).sum())
+    return dict(checked_segments=count, mesh_intersections=hits, body_warnings=warnings)
 
 
 def run(args):
@@ -50,8 +65,7 @@ def run(args):
     dt = 1/cfg["simulation"]["fps"]
     ground = bg.ground_z if bg.has_ground else cfg["visual"].get("ground_z", 0.)
     nav = cfg["path_planning"]
-    space = Airspace(bg.grid, bg.surface, ground+cfg["simulation"]["min_flight_altitude"],
-                     nav["climb_clearance"])
+    space = Airspace.for_fleet(bg.grid, bg.surface, ground+cfg["simulation"]["min_flight_altitude"], nav)
     traffic = Traffic(space, dt, nav)
     drones = []
     for i in range(args.count):
@@ -87,13 +101,14 @@ def run(args):
             if min(speed0, speed1) > 1.:
                 dot = sum(x*y for x, y in zip(v, d.velocity))
                 sharp += int(dot < math.sqrt(.5)*speed0*speed1)
-    geometry = check_mesh(bg.mesh, segments) if segments is not None else {}
+    geometry = (check_mesh(bg.mesh, segments, space.body_radius, space.half_height)
+                if segments is not None else {})
     return dict(scene=args.scene, seed=args.seed, agents=len(drones), frames=args.frames,
                 total_ms=dict(zip(("p50", "p95", "p99", "max"),
                                   np.percentile(frames, [50, 95, 99, 100]).round(3).tolist())),
                 navigation_p95_ms=round(float(np.percentile(motion, 95)), 3),
                 turns_over_45=sharp, blocked_steps=unsafe, stops=traffic.stops,
-                planned=traffic.plans, deferred_agent_frames=traffic.deferred,
+                planned=traffic.plans, reused=traffic.reused, deferred_agent_frames=traffic.deferred,
                 cbs_groups=traffic.cbs_groups, reservation_groups=traffic.reservations,
                 safety_holds=traffic.holds, repaired_legs=traffic.rejoins,
                 cell_size=space.cell, **geometry)
@@ -105,7 +120,7 @@ if __name__ == "__main__":
     parser.add_argument("--count", type=int, default=100)
     parser.add_argument("--frames", type=int, default=300)
     parser.add_argument("--seed", type=int, default=17)
-    parser.add_argument("--mesh-check", action="store_true", help="独立检查移动中心线与模型交点")
+    parser.add_argument("--mesh-check", action="store_true", help="独立检查移动中心线与模型交点和机身净空风险")
     options = parser.parse_args()
     if options.count < 2 or options.frames < 1:
         parser.error("count >= 2 and frames >= 1 required")

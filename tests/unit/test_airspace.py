@@ -44,6 +44,22 @@ class FlightTest(unittest.TestCase):
         for a, b in zip(route, route[1:]):
             self.assertTrue(space.clear(a, b))
 
+    def test_rotor_clearance_includes_nearby_cells_and_keeps_layout(self):
+        g = MapGrid([], bounds=(0., 0., 100., 100.), cell_size=5.)
+        g.obstacle_grid[10, 10] = True
+        g.obstacle_height[10, 10] = 30.
+        a, b = (5., 42., 10.), (95., 42., 10.)
+        space = Airspace.for_fleet(g, None, 5., dict(body_radius=8.5, body_half_height=1.5,
+                                                        climb_clearance=1.))
+        self.assertTrue(Airspace(g).clear(a, b))
+        self.assertFalse(space.clear(a, b))
+        self.assertTrue(space.clear((5., 39., 10.), (95., 39., 10.)))
+        self.assertEqual(space.project((44., 44., 10.))[2], 31.5)
+        self.assertTrue(space.clear((5., 42., 32.), (95., 42., 32.)))
+        self.assertEqual(g.obstacle_grid.sum(), 1)
+        with self.assertRaises(ValueError):
+            Airspace(g, body_radius=-1.)
+
     def test_profile_under_deadline(self):
         space = wall(40., True)
         route = space.route(self.a, self.b, perf_counter()-1)
@@ -137,6 +153,21 @@ class FlightTest(unittest.TestCase):
         self.assertLess(d.velocity[0], 0.)
         self.assertEqual(d._cbs_goal, (-40., 0., 50.))
 
+    def test_slow_follow_and_sudden_stop(self):
+        nav = Traffic(Airspace(grid()), 1/30, {})
+        d = BaseDrone("d", "test", [5., 50., 30.], [10., 0., 0.], max_speed=35.)
+        target = BaseDrone("a", "test", [6.7, 50., 30.], [8., 0., 0.])
+        for frame in range(40):
+            if frame == 10:
+                target.set_velocity([0., 0., 0.])
+            nav.request(d, target.position, 1, target)
+            nav.step(frame/30)
+            nav.advance(d, 1/30)
+            target.update_position(1/30)
+            self.assertGreaterEqual(d.velocity[0], -1e-7)
+            self.assertLessEqual(d.position[0], target.position[0]+1e-7)
+        self.assertLess(dist(d.position, target.position), .05)
+
     def test_moving_goal_loses_visibility(self):
         space = wall(90.)
         nav = Traffic(space, 1/30, {})
@@ -147,6 +178,28 @@ class FlightTest(unittest.TestCase):
             nav.advance(d, 1/30)
         self.assertEqual(nav.plans, 2)
         self.assertTrue(all(space.clear(a, b) for a, b in zip(d._cbs_path, d._cbs_path[1:])))
+
+    def test_safe_tail_repair_and_periodic_refresh(self):
+        nav = Traffic(wall(13., True), 1/30, dict(refresh_seconds=.1))
+        d = BaseDrone("d", "test", list(self.a), max_speed=35.)
+        target = object()
+        for tick in range(4):
+            goal = (95., 55.+tick*3., 10.)
+            nav.request(d, goal, 1, target)
+            nav.step(tick*.2)
+            self.assertEqual(d._cbs_goal, goal)
+            self.assertTrue(all(nav.space.clear(a, b)
+                                for a, b in zip(d._cbs_path, d._cbs_path[1:])))
+        self.assertEqual((nav.plans, nav.reused), (2, 2))
+
+    def test_reject_tail_repair_through_new_obstacle(self):
+        from algorithms.traffic import Route
+        nav = Traffic(wall(80.), 1/30, {})
+        a, bend, old = (5., 45., 10.), (40., 45., 10.), (95., 45., 10.)
+        route = Route([a, bend, old], old, 0.)
+        self.assertTrue(nav.space.clear(bend, old))
+        self.assertIsNone(nav._retarget(route, a, (95., 64., 10.), 30.))
+        self.assertEqual(route.points[-1], old)
 
 
     def test_one_hundred_routes(self):
@@ -190,14 +243,18 @@ class FlightTest(unittest.TestCase):
 
     def test_dense_crossing_keeps_separation_and_makes_progress(self):
         dt = 1/30
-        for count in (6, 12):
+        for count in (6, 12, 32, 40):
             angles = np.arange(count)*2*np.pi/count
-            pos = np.c_[30*np.cos(angles), 30*np.sin(angles), np.full(count, 50.)]
+            radius = np.random.default_rng(23).uniform(28., 32., count) if count >= 32 else 30.
+            pos = np.c_[radius*np.cos(angles), radius*np.sin(angles), np.full(count, 50.)]
             goals = pos * (-1., -1., 1.)
             fleet = [BaseDrone(str(i), "test", p.tolist(), max_speed=30.) for i, p in enumerate(pos)]
             nav = Traffic(Airspace(MapGrid([])), dt, dict(conflict_budget_ms=50,
                           acceleration=100., turn_rate_deg=180., climb_rate=22.))
             for frame in range(150):
+                if frame == 20:
+                    fleet.reverse()
+                    goals = goals[::-1]
                 for drone, goal in zip(fleet, goals):
                     nav.request(drone, goal, 0)
                 nav.step(frame*dt)
@@ -208,14 +265,78 @@ class FlightTest(unittest.TestCase):
                 for drone in fleet:
                     nav.advance(drone, dt)
             self.assertGreater(nav.reservations, 0)
+            self.assertEqual(nav.holds, 0)
             self.assertTrue(all(dist(d.position, g) < .5 for d, g in zip(fleet, goals)))
+
+    def test_crossing_cancels_on_new_destination(self):
+        theta = np.arange(6)*np.pi/3
+        start = np.c_[30*np.cos(theta), 30*np.sin(theta), np.full(6, 50.)]
+        goals = start * (-1., -1., 1.)
+        ds = [BaseDrone(str(i), "test", p.tolist(), max_speed=30.) for i, p in enumerate(start)]
+        nav = Traffic(Airspace(MapGrid([])), 1/30, dict(conflict_budget_ms=50))
+        for k in range(2):
+            if k:
+                goals[0] = (70., 0., 50.)
+            for d, goal in zip(ds, goals):
+                nav.request(d, goal, 0)
+            nav.step(k/30)
+            self.assertEqual(len(nav.crossings), 1-k)
+            for d in ds:
+                nav.advance(d, 1/30)
+        self.assertEqual(ds[0]._cbs_goal, tuple(goals[0]))
+
+    def test_group_turn_checks_obstacles_and_climb_limits(self):
+        from algorithms.cbs_pathplan import crossing_schedule
+        theta = np.arange(6)*np.pi/3
+        offsets = np.c_[30*np.cos(theta), 30*np.sin(theta), np.zeros(6)]
+        start, end = (50., 50., 10.)+offsets, (50., 50., 20.)-offsets
+        args = (start, end, np.full(6, 30.))
+        self.assertIsNone(crossing_schedule(*args, wall(90., True), 4., 1/30, 5., perf_counter()+1))
+        points, ticks = crossing_schedule(*args, Airspace(grid()), 4., 1/30, 5., perf_counter()+1)
+        steps = np.diff(np.concatenate((start[None], points)), axis=0)
+        self.assertTrue((np.linalg.norm(steps, axis=2) <= ticks[:, None]+1e-8).all())
+        self.assertTrue((abs(steps[:, :, 2]) <= ticks[:, None]*5/30+1e-8).all())
+        np.testing.assert_array_equal(points[-1], end)
+
+    def test_dense_turn_uses_height_only_with_headroom(self):
+        from algorithms.cbs_pathplan import crossing_schedule
+        theta = np.arange(32)*np.pi/16
+        pos = np.c_[30*np.cos(theta), 30*np.sin(theta), np.full(32, 50.)]
+        goals = pos * (-1., -1., 1.)
+
+        def plan(space):
+            path, _ = crossing_schedule(pos, goals, np.full(32, 30.), space, 4., 1/30, 22.,
+                                        perf_counter()+1.)
+            return np.concatenate((pos[None], path))
+
+        layered = plan(Airspace(MapGrid([])))
+        flat = plan(Airspace(MapGrid([]), minimum=49., ceiling=51.))
+        self.assertGreater(np.ptp(layered[:, :, 2]), 4.)
+        np.testing.assert_allclose(flat[:, :, 2], 50.)
+        self.assertLess(np.linalg.norm(np.diff(layered, axis=0), axis=2).sum(),
+                        np.linalg.norm(np.diff(flat, axis=0), axis=2).sum())
 
     def test_final_sweep_rechecks_after_a_stop(self):
         from algorithms.traffic import _guard_steps
-        p = np.array([[0., 0., 25.], [6., 0., 25.], [12., 0., 25.]])
+        # The front two have no braking room left. Stopping them creates
+        # a new conflict with the initially safe follower.
+        p = np.array([[0., 0., 25.], [6., 0., 25.], [10., 0., 25.]])
         v = np.array([[5., 0., 0.], [5., 0., 0.], [-5., 0., 0.]])
         _guard_steps(p, v, np.zeros(3), np.full(3, 5.), 1., 4.)
         np.testing.assert_array_equal(v, np.zeros_like(v))
+
+    def test_final_sweep_brakes_only_the_follower(self):
+        from algorithms.traffic import _guard_steps
+        p = np.array([[0., 0., 25.], [6., 0., 25.]])
+        v = np.array([[8., 0., 0.], [3., 0., 0.]])
+        self.assertEqual(_guard_steps(p, v, np.zeros(2), np.full(2, 8.), 1., 4.), 0)
+        np.testing.assert_allclose(v[:, 0], [5., 3.])
+        self.assertFalse(_velocity_conflict(p[0], v[0], p[1], v[1], 1., 4.))
+
+    def test_slow_approach_limits_avoidance_speed(self):
+        from algorithms.cbs_pathplan import _velocity_options
+        v = (.5, 0., 0.)
+        self.assertTrue(all(hypot(*w) <= .71 for _, w in _velocity_options(v, 30., 4., .65)))
 
     def test_repair_leg_at_wall_instead_of_stopping(self):
         from algorithms.traffic import Route

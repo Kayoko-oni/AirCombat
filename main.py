@@ -1435,8 +1435,7 @@ def _run_round(config, display):
     if nav_cfg.get("height_aware", True):
         from algorithms.airspace import Airspace
         from algorithms.traffic import Traffic
-        space = Airspace(active_grid, _surface, min_flight_altitude,
-                         float(nav_cfg.get("climb_clearance", 5.)))
+        space = Airspace.for_fleet(active_grid, _surface, min_flight_altitude, nav_cfg)
         traffic = Traffic(space, frame_time, nav_cfg)
     if _ground_z > 0:
         LOGGER.info("[Ground] ground_z=%.2f min_flight_altitude=%.2f", _ground_z, min_flight_altitude)
