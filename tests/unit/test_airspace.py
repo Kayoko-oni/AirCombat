@@ -98,6 +98,33 @@ class FlightTest(unittest.TestCase):
         self.assertLess(length(path), 1.04*dist(a, b))
         self.assertTrue(all(space.clear(u, v) for u, v in zip(path, path[1:])))
 
+    def test_open_steps_check_rounded_destination_cells(self):
+        # Adding a displacement one ULP below the cell size can still cross
+        # two grid indices. A roof in that second neighbour must be checked.
+        g = MapGrid([], bounds=(-120.1, -110.03, 149.8, 110.3), cell_size=5.)
+        start = np.array([[134.89999999999998, -10.030000000000003, 60.]])
+        velocity = np.array([[np.nextafter(5., 0.), 0., 0.]])
+        end = (start + velocity)[0]
+        ij = g.world_to_grid(*end[:2])
+        self.assertEqual(ij[0], g.world_to_grid(*start[0, :2])[0] + 2)
+        g.obstacle_grid[ij] = True
+        g.obstacle_height[ij] = 90.
+        space = Airspace(g)
+        self.assertFalse(space.open_steps(start, velocity, 1.)[0])
+        self.assertFalse(space.clear(start[0], end))
+
+    def test_every_accepted_batch_leg_passes_the_individual_sweep(self):
+        space = wall(55.)
+        rng = np.random.default_rng(53)
+        points = rng.uniform((0, 0, 5), (100, 100, 350), (1500, 3))
+        pos = np.array([space.project(p) for p in points])
+        vel = rng.uniform(-65, 65, size=pos.shape)
+        for dt, preview in ((1/30, False), (.4, True)):
+            ok = space.open_steps(pos, vel, dt, preview=preview)
+            self.assertTrue(ok.any() and not ok.all())
+            for a, b in zip(pos[ok], (pos+vel*dt)[ok]):
+                self.assertTrue(space.clear(a, b), (a, b))
+
     def test_ceiling_and_bounds(self):
         space = wall(400., True)
         self.assertEqual(space.route(self.a, self.b, perf_counter()+1), [])

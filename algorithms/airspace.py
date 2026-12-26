@@ -77,6 +77,17 @@ class Airspace:
         self.floors = _expand(self.floors, self.cell, body_radius)
         self.peak = float(self.floors.max())
         self.rows = self.floors.tolist()
+        # Conservative per-cell envelopes for one tick and the cruise preview.
+        # Max-pool each axis separately to avoid constructing a dense 4D window.
+        self._local_peaks = {}
+        for radius in (1, 3):
+            peak = self.floors
+            for axis in (0, 1):
+                pad = [(0, 0), (0, 0)]
+                pad[axis] = (radius, radius)
+                line = np.pad(peak, pad, mode="edge")
+                peak = np.lib.stride_tricks.sliding_window_view(line, 2*radius+1, axis).max(-1)
+            self._local_peaks[radius] = peak
         self.layers = {}
         self.passages = {}
         self.bands = {}
@@ -109,13 +120,22 @@ class Airspace:
         return any(a <= lo+1e-7 and hi <= b+1e-7 for a, b in self.bands.get((i, j), ()))
 
     def project(self, point):
-        x = min(self.x1, max(self.x0, float(point[0])))
-        y = min(self.y1, max(self.y0, float(point[1])))
-        i, j = self.grid.world_to_grid(x, y)
-        z = min(float(point[2]), self.ceiling)
-        if self.bands and self._in_passage(i, j, z, z):
+        """Clamp to the map, then lift only points below their local clearance."""
+        x, y, z = float(point[0]), float(point[1]), float(point[2])
+        if not self.x0 <= x <= self.x1:
+            x = min(self.x1, max(self.x0, x))
+        if not self.y0 <= y <= self.y1:
+            y = min(self.y1, max(self.y0, y))
+        if z > self.ceiling:
+            z = self.ceiling
+        if z >= self.peak:
             return x, y, z
-        return x, y, max(self.rows[i][j], z)
+        # Bounds are inclusive. The same in-range indexing is used by clear().
+        i, j = int((x-self.x0)/self.cell), int((y-self.y0)/self.cell)
+        height = self.rows[i][j]
+        if z >= height or (self.bands and self._in_passage(i, j, z, z)):
+            return x, y, z
+        return x, y, height
 
     def spans(self, a, b):
         """Entry/exit fractions and the top floor of each crossed cell."""
@@ -151,6 +171,27 @@ class Airspace:
                 j, ty = j+sy, ty+uy
             t = stop
 
+    def open_steps(self, positions, velocities, dt, *, preview=False):
+        """Certify unobstructed short legs in bulk for already projected starts.
+
+        The query is conservative. A False entry still needs the exact sweep,
+        including passages below roofs, corner contacts and longer movements.
+        """
+        radius = 3 if preview else 1
+        x, y, z = positions.T
+        dx, dy, dz = velocities.T * dt
+        xx, yy, zz = x + dx, y + dy, z + dz
+        i = ((x-self.x0)/self.cell).astype(np.intp)
+        j = ((y-self.y0)/self.cell).astype(np.intp)
+        high = self._local_peaks[radius][i, j]
+        # Test the actual destination cells. A displacement just below one
+        # cell can still reach the second neighbour after floating-point rounding.
+        u = np.floor((xx-self.x0)/self.cell)
+        v = np.floor((yy-self.y0)/self.cell)
+        return ((np.abs(u-i) <= radius) & (np.abs(v-j) <= radius)
+                & (xx >= self.x0) & (xx <= self.x1) & (yy >= self.y0) & (yy <= self.y1)
+                & (np.minimum(z, zz) >= high) & (np.maximum(z, zz) <= self.ceiling))
+
     def clear_batch(self, points, deadline=inf):
         """Accept an unobstructed bounding box at once, otherwise sweep the legs."""
         x, y, z = points.min(axis=(0, 1))
@@ -174,11 +215,12 @@ class Airspace:
             return False
         # Most per-frame sweeps remain inside one cell. The bounds above
         # guarantee nonnegative grid coordinates for both endpoints.
-        if min(a[2], b[2]) >= self.peak:
+        low = a[2] if a[2] < b[2] else b[2]
+        if low >= self.peak:
             return True
         i, j = int((b[0]-self.x0)/self.cell), int((b[1]-self.y0)/self.cell)
         if (i == int((a[0]-self.x0)/self.cell) and j == int((a[1]-self.y0)/self.cell)
-                and min(a[2], b[2])+1e-7 >= self.rows[i][j]):
+                and low+1e-7 >= self.rows[i][j]):
             return True
         if b[2]+1e-7 < self.rows[i][j] and not self._in_passage(i, j, b[2], b[2]):
             return False

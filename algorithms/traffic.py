@@ -1,4 +1,5 @@
 """Rolling-horizon flight control for the simulator. No per-drone map copies."""
+from bisect import bisect_left, insort
 from dataclasses import dataclass
 from math import dist, hypot
 from time import perf_counter
@@ -7,6 +8,10 @@ import numpy as np
 
 from algorithms.airspace import length
 from algorithms.cbs_pathplan import cbs_velocity_window, crossing_schedule, reserve_velocity_window
+
+
+_PREVIEW_SECONDS = .4
+_BATCH_SWEEP_MIN = 32
 
 
 @dataclass
@@ -274,24 +279,26 @@ class Traffic:
             limited = cruise & (norm > self.accel_step)
             velocity[limited] = previous[limited]+delta[limited]*(self.accel_step/norm[limited, None])
 
-    def _settle(self, velocity, teams, goals, terminal, drift, distance, caps):
-        """Queue at occupied stationary endpoints instead of repeatedly swapping sides."""
+    def _settle(self, velocity, teams, goals, terminal, target_speed, distance, caps):
+        """Nearest arrival wins a shared endpoint. Ties keep the request order."""
         r = self.separation
         if r <= 0:
             return
-        local = np.flatnonzero(terminal & (distance < 2*r))
-        owners = []
-        for i in local[np.argsort(distance[local], kind="stable")]:
-            if drift[i] @ drift[i] > 1.:
-                continue
-            if any(teams[i] == teams[j] and dist(goals[i], goals[j]) < r for j in owners):
-                velocity[i] = 0.
-                caps[i] = 0.
-            else:
-                owners.append(i)
-                if distance[i] < .05:
-                    velocity[i] = 0.
-                    caps[i] = 0.
+        local = np.flatnonzero(terminal & (distance < 2*r) & (target_speed <= 1.))
+        owners = {}
+        for i in local[np.argsort(distance[local], kind="stable")].tolist():
+            # Index the already claimed positions by team and X. A patrol
+            # ring has many parked aircraft, but very few within one strip.
+            claimed = owners.setdefault(teams[i], [])
+            point = goals[i]
+            left = bisect_left(claimed, (point[0]-r,))
+            right = bisect_left(claimed, (point[0]+r,), left)
+            if not any(dist(point, q) < r for q in claimed[left:right]):
+                insort(claimed, point)
+                if distance[i] >= .05:
+                    continue
+            velocity[i] = 0.
+            caps[i] = 0.
 
     def _waypoint(self, pos, route, goal, speed):
         points = route.points
@@ -300,6 +307,8 @@ class Traffic:
         k = route.index
         # Once a shortcut passes a bend, never steer back to that old bend.
         # Near a crest, proximity alone does not authorize skipping the climb.
+        if k == len(points)-1 and points[k] == goal:
+            return goal
         radius = max(2., speed*.38)
         while k+1 < len(points):
             a, b = points[k], points[k+1]
@@ -395,6 +404,7 @@ class Traffic:
         self.commands.clear()
         batch, self.requests = self.requests, []
         if not batch:
+            self.cruise_speeds.clear()
             self.crossings.clear()
             self.routes.clear()
             self.tracks.clear()
@@ -567,9 +577,12 @@ class Traffic:
         # Preview only cruise motion. CBS and the final sweep see the revised
         # velocity, and the unplanned movement path in advance() stays intact.
         if not space.bands:
-            for i in np.flatnonzero((distance > caps*self.dt) & (~direct | turning | (teams == 0))):
+            preview = (distance > caps*self.dt) & (~direct | turning | (teams == 0))
+            if len(batch) >= _BATCH_SWEEP_MIN:
+                preview &= ~space.open_steps(pos, velocity, _PREVIEW_SECONDS, preview=True)
+            for i in np.flatnonzero(preview):
                 velocity[i] = self._terrain_velocity(positions[i], velocity[i].tolist(), goals[i])
-        self._settle(velocity, teams, goals, direct, drift, distance, caps)
+        self._settle(velocity, teams, goals, direct, target_speed, distance, caps)
         budget, coordinated = self.conflict_budget, None
         # Only short legs to distinct stationary goals can use a synchronized turn.
         # Avoid a second conflict graph for flights to a common base.
@@ -586,19 +599,26 @@ class Traffic:
         steer_traffic(pos, velocity, teams, self.separation, self.horizon, space, caps,
                       budget, self, goals, coordinated)
         velocity *= np.minimum(1., caps/np.maximum(np.linalg.norm(velocity, axis=1), 1e-9))[:, None]
-        for i, (drone, _, _, _) in enumerate(batch):
-            velocity[i] = self._static_step(drone, positions[i], velocity[i].tolist(), self.dt)
+        if len(batch) >= _BATCH_SWEEP_MIN:
+            swept = space.open_steps(pos, velocity, self.dt)
+            if self.climb_rate:
+                swept &= np.abs(velocity[:, 2]) <= self.climb_rate
+            remaining = np.flatnonzero(~swept)
+        else:
+            remaining = range(len(batch))
+        for i in remaining:
+            velocity[i] = self._static_step(batch[i][0], positions[i], velocity[i].tolist(), self.dt)
         self.holds += _guard_steps(pos, velocity, teams, caps, self.dt, self.separation)
-        for i, (drone, _, _, _) in enumerate(batch):
-            drone.set_velocity(velocity[i].tolist())
-            self.commands[id(drone)] = (positions[i], tuple(drone.velocity))
+        for (drone, _, _, _), point, v in zip(batch, positions, velocity.tolist()):
+            drone.set_velocity(v)
+            self.commands[id(drone)] = (point, tuple(drone.velocity))
 
     def _terrain_velocity(self, pos, velocity, goal):
         """Lift an incoming velocity over the next roof without reversing course."""
         x, y, z = pos
         vx, vy, vz = velocity
         speed = hypot(vx, vy, vz)
-        span = min(.4, dist(pos, goal)/max(speed, 1e-8))
+        span = min(_PREVIEW_SECONDS, dist(pos, goal)/max(speed, 1e-8))
         if span <= self.dt or min(z, z+vz*span) >= self.space.peak:
             return velocity
         end = (x+vx*span, y+vy*span)
@@ -624,7 +644,7 @@ class Traffic:
         if self.climb_rate and abs(velocity[2]) > self.climb_rate:
             factor = self.climb_rate/abs(velocity[2])
             velocity = [v*factor for v in velocity]
-        step = tuple(x+v*dt for x, v in zip(pos, velocity))
+        step = pos[0]+velocity[0]*dt, pos[1]+velocity[1]*dt, pos[2]+velocity[2]*dt
         if self.space.clear(pos, step):
             return velocity
         # Retry the original leg *before* checking teammate separation.

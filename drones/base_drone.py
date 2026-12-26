@@ -43,20 +43,15 @@ class BaseDrone:
     death_cause: str | None = None
 
     def update_position(self, delta_time: float) -> None:
-        """根据当前速度更新位置"""
-        #如果无人机被判定坠毁, 那么直接return, 不再继续调用此函数更新位置
-        #如果无人机被判定存活, 那么实现 new_position = old_position + velocity * delta_time
-                            #实现方式: zip(...), 将里面的两个列表, 每次各取出一个元素, 分别赋值给p和v, 每次循环计算 p + v * delta_time, 作为一个新的列表元素赋值给 self.position
-        #将当前位置副本添加至轨迹列表 避免后续修改是position时影响到现有的点
-        #当轨迹点列表的元素数量超过40个时 自动移除最旧的一个列表元素 实现列表的更新
-
+        """按三维速度积分。轨迹保留独立副本，以免下一帧的高度修正改写历史。"""
         if self.destroyed:
             return
-        self.position = [p + v * delta_time for p, v in zip(self.position, self.velocity)]
+        x, y, z = self.position
+        vx, vy, vz = self.velocity
+        self.position = [x + vx * delta_time, y + vy * delta_time, z + vz * delta_time]
         self.trail.append(self.position.copy())
         if len(self.trail) > 40:
             self.trail.pop(0)
-        # TODO: 优化轨迹存储，或许使用deque以提高性能
 
     def update_battery(self, delta_time: float, drain_rate: float = 5.0) -> None: #TODO；将电池消耗速率写入配置文件
         """
@@ -87,11 +82,13 @@ class BaseDrone:
             self.death_timer = 0.0
 
     def set_velocity(self, velocity: List[float]) -> None:
-        """
-        设置速度向量，自动限制在最大速度内
-        """
-        #此处限制速度的逻辑是: xyz三个方向上的速度分别不超过最大值, 这个逻辑可能有些问题，讨论过后可以更改
-        self.velocity = [max(min(v, self.max_speed), -self.max_speed) for v in velocity]
+        """保持原有逐轴限速规则，已在规划器中限速的指令可直接复制。"""
+        vx, vy, vz = velocity
+        limit = self.max_speed
+        if -limit <= vx <= limit and -limit <= vy <= limit and -limit <= vz <= limit:
+            self.velocity = [vx, vy, vz]
+        else:
+            self.velocity = [max(min(v, limit), -limit) for v in velocity]
 
     def apply_damage(self, amount: float) -> None:
         """无人机碰撞后的坠毁判定程序, 传入此次碰撞受到的伤害"""
