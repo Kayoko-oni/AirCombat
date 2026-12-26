@@ -60,12 +60,12 @@ class Layout:
     scene: tuple
 
 
-def layout(width, height, dpi, sidebar=True, console=False):
+def layout(width, height, dpi, sidebar=True, console=False, review=False):
     """Use logical units, returning disjoint pixel rectangles for the native widgets."""
     w, h = max(1, width), max(1, height)
     scale = min(max(1.0, dpi), w / 600, h / 440)
     top = round(64 * scale)
-    bottom = round((150 if console else 60) * scale)
+    bottom = round((150 if console else 124 if review else 60) * scale)
     side = round(min(268, w / scale * 0.31) * scale) if sidebar else 0
     middle = h - top - bottom
     return Layout(
@@ -173,6 +173,11 @@ GLYPHS = {
     "coast": [[(2, y), (7, y - 2), (12, y), (17, y - 2), (22, y)] for y in (8, 14, 20)],
     "pause": [[(9, 5), (9, 19)], [(15, 5), (15, 19)]],
     "resume": [[(7, 4), (19, 12), (7, 20), (7, 4)]],
+    "review": [[(2, 4), (2, 10), (8, 10)], [(11, 7), (11, 13), (16, 15)]],
+    "previous": [[(6, 5), (6, 19)], [(18, 5), (8, 12), (18, 19), (18, 5)]],
+    "next": [[(18, 5), (18, 19)], [(6, 5), (16, 12), (6, 19), (6, 5)]],
+    "play": [[(6, 4), (19, 12), (6, 20), (6, 4)]],
+    "hold": [[(8, 5), (8, 19)], [(16, 5), (16, 19)]],
     "restart": [[(3, 4), (3, 10), (9, 10)]],
     "paths": [[(4, 18), (9, 7), (15, 16), (20, 5)]],
     "trails": [
@@ -209,8 +214,8 @@ def _icon(key, size, color):
         d.polygon([(3, 67), (48, 8), (93, 67), (48, 45)], fill=color)
         d.polygon([(20, 77), (48, 56), (76, 77), (48, 71)], fill=TEXT)
     for path in GLYPHS.get(key, ()):
-        d.line([(4 * x, 4 * y) for x, y in path], color, 12 if key == "pause" else 8, joint="curve")
-    if key == "restart":
+        d.line([(4 * x, 4 * y) for x, y in path], color, 12 if key in ("pause", "hold") else 8, joint="curve")
+    if key in ("restart", "review"):
         d.arc((12, 12, 84, 84), 206, 524, fill=color, width=9)
     if key in ("reset", "radar"):
         for r in (17,) if key == "reset" else (20, 40):
@@ -329,7 +334,7 @@ def toolbar(rect, scale, hover, current, loading, paused, finished, failed, elap
     elif loading:
         state = tr("载入中", "Loading")
     elif replay:
-        state = tr("飞行回放", "Replay")
+        state = tr("飞行回放" if full else "回放", "Replay")
     elif finished:
         state = tr("已结束", "Ended")
     elif paused:
@@ -363,11 +368,63 @@ def toolbar(rect, scale, hover, current, loading, paused, finished, failed, elap
     return s
 
 
-def controls(rect, scale, hover, toggles, console, feedback):
+EVENTS = {
+    "loss": (BLUE, "减员", "Loss"),
+    "radar": (AMBER, "雷达离线", "Radar"),
+    "base": (RED, "基地受损", "Base hit"),
+}
+
+
+def _timeline(s, t):
+    """The hit box includes the markers and ruler, not only the thin rail."""
+    w, y = s.w, 32
+    s.box(0, 0, w, 64, PANEL)
+    s.box(0, 63, w, 1, RULE)
+    s.button("previous", 18, y, 38, "", enabled=t.cursor > 0)
+    s.button("hold" if t.playing else "play", 62, y, 45, "", primary=True, enabled=t.last > 0)
+    s.button("next", 113, y, 38, "", enabled=t.cursor < t.last)
+    s.button("speed", 161, y, 56, f"{t.rate:g}×")
+    s.text(260, 22, f"{(t.cursor-t.last)/t.fps:.2f} s", 14, TEXT, NUMBERS, "m")
+    s.text(260, 42, f"{t.cursor+1} / {t.last+1}", 11, DIM, NUMBERS, "m")
+
+    legend = w >= 920
+    left, right = 315, w-(232 if legend else 22)
+    if legend:
+        x = right + 20
+        for color, zh, en in EVENTS.values():
+            s.box(x, y-4, 7, 7, color, 3)
+            s.text(x+13, y-1, tr(zh, en), 12, SOFT)
+            x += 55 if zh == "减员" else 76
+    s.buttons["scrub"] = tuple(map(s.px, (left, 5, right, 59)))
+    rail = y-4
+    width = right-left
+    unit = width / max(1, t.last)
+    cursor = left+t.cursor*unit
+    s.box(left, rail-2, width, 4, RULE, 2)
+    s.box(left, rail-2, cursor-left, 4, ACCENT, 2)
+    seconds = t.last / t.fps
+    # Leave enough room for time labels on narrow windows and long recordings.
+    stride = max(1, ceil(48*seconds/width))
+    for age in range(stride, int(seconds)+1, stride):
+        x = right-age*t.fps*unit
+        if x-left > 65:
+            s.box(x, rail+6, 1, 4, DIM)
+            s.text(x, 49, f"-{age}", 11, DIM, NUMBERS, "m")
+    s.text(left, 48, f"-{seconds:.1f} s", 12, DIM, NUMBERS)
+    s.text(right, 48, tr("当前", "Now"), 11, DIM, REGULAR, "r")
+    for i, kind in t.markers:
+        x = left+i*unit
+        s.box(x-1.5, rail-13, 3, 8, EVENTS[kind][0], 1)
+    r = 8 if s.hover == "scrub" else 6
+    s.box(cursor-r, rail-r, 2*r, 2*r, TEXT, r)
+    s.box(cursor-3, rail-3, 6, 6, ACTIVE, 3)
+
+
+def controls(rect, scale, hover, toggles, console, feedback, timeline=None, can_review=True):
     s = Strip(rect, scale, hover)
     w = s.w
     s.box(0, 0, w, 1, RULE)
-    full = w >= 865
+    full = w >= 900
     y = s.h - 30
     x = 18
     for key, zh, en in (
@@ -385,17 +442,22 @@ def controls(rect, scale, hover, toggles, console, feedback):
         s.button(key, x, y, 84 if full else 42, tr(zh, en) if full else "")
         x += 92 if full else 50
     s.button("panel", w - 61, y, 43, "", active=toggles["panel"])
-    s.button("console", w - 169, y, 100, tr("控制台", "Console"), active=console)
-    if w - x > 390:
-        s.text(
-            (x + w - 169) / 2,
-            y - 1,
-            tr("R 复位    P 暂停    T 路径", "R Reset    P Pause    T Paths"),
-            12,
-            DIM,
-            REGULAR,
-            "m",
-        )
+    small = w < 690
+    end = w - (112 if small else 169)
+    s.button("console", end, y, 43 if small else 100, "" if small else tr("控制台", "Console"), active=console)
+    size = 112 if full else 78
+    end -= size + 8
+    if timeline is not None:
+        label = tr("返回现场" if full else "返回", "Live")
+    else:
+        label = tr("飞行回放" if full else "回放", "Replay" if full else "View")
+    s.button("review", end, y, size, label, active=timeline is not None, enabled=can_review)
+    if end-x > 184:
+        tip = tr("← → 逐帧    空格 播放", "Arrows Step    Space Play") if timeline else tr(
+            "R 复位    P 暂停    B 回放", "R Reset    P Pause    B Replay")
+        s.text((x+end)/2, y-1, tip, 12, DIM, REGULAR, "m", limit=end-x-8)
+    if timeline is not None and not console and s.h >= 120:
+        _timeline(s, timeline)
     if console:
         s.box(0, 0, w, 90, PANEL)
         s.text(
@@ -524,7 +586,7 @@ def sidebar(rect, scale, hover, data):
         (w / 2 + 10, BLUE, tr("防守", "DEF"), defense),
     ]:
         s.text(x, y + 21, label, 13, color, BOLD)
-        s.text(x + 31, y + 23, count, 22 if narrow else 29, color, NUMBERS)
+        s.text(x + (34 if narrow else 39), y + 23, count, 21 if narrow else 26, color, NUMBERS)
     if data.formations and h-y >= 176:
         s.text(margin, y+47, tr(f"编队 {len(data.squads)} 组", f"Squads {len(data.squads)}"), 12, RED)
         s.text(w/2+10, y+47, tr(f"布防 {len(data.posts)} 架", f"Guard {len(data.posts)}"), 12, BLUE)

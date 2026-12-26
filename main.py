@@ -1533,7 +1533,8 @@ def _run_round(config, display):
                     display.process_commands()   # 暂停时命令仍可执行（S7d）
                     if not display.is_open:
                         break
-                time.sleep(frame_time)
+                time.sleep(min(frame_time, .01))
+                frame_start = time.perf_counter()
                 continue
             frame_idx += 1
             sim_elapsed = frame_idx / fps
@@ -1619,52 +1620,50 @@ def _run_round(config, display):
                 )
             #对在alive_drone列表中(也就是确认存活的)无人机, 执行位置更新操作"""
 
-            #8. 基地碰撞检测
-            if base_manager.check_collisions(drones):
+            # 结束帧也要提交给窗口和回放，保留最终血量及爆炸。
+            ended = base_manager.check_collisions(drones)
+            if ended:
                 LOGGER.info("Base destroyed! Attackers win!")
-                break
+            else:
+                #9. 随机生成进攻无人机
+                existing = len(drones)
+                spawn_timer += frame_time  #随机生成进攻方无人机
+                if spawn_timer >= next_spawn_time:
+                    spawn_timer = 0.0
+                    next_spawn_time = random.uniform(spawn_min, spawn_max)
+                    spawn_random_drone(
+                        config, drones, base_position,
+                        map_grid=layout_grid, swarm=swarm, sim_time=sim_elapsed,
+                    )
+                    if swarm is not None and swarm.size > 1:
+                        # Preserve the old mean spawn rate (three aircraft per interval).
+                        next_spawn_time *= max(1., (len(drones)-existing)/3.)
 
-            #9. 随机生成进攻无人机
-            existing = len(drones)
-            spawn_timer += frame_time  #随机生成进攻方无人机
-            if spawn_timer >= next_spawn_time:
-                spawn_timer = 0.0
-                next_spawn_time = random.uniform(spawn_min, spawn_max)
-                spawn_random_drone(
-                    config, drones, base_position,
-                    map_grid=layout_grid, swarm=swarm, sim_time=sim_elapsed,
+                #10. 平衡防守方数量
+                balance_defenders(
+                    config, drones,
+                    base_positions=[base_position],
+                    map_grid=layout_grid,
                 )
-                if swarm is not None and swarm.size > 1:
-                    # Preserve the old mean spawn rate (three aircraft per interval).
-                    next_spawn_time *= max(1., (len(drones)-existing)/3.)
 
-            #10. 平衡防守方数量
-            balance_defenders(
-                config, drones,
-                base_positions=[base_position],
-                map_grid=layout_grid,
-            )
-
-            if swarm is not None and swarm.barrier and len(drones) > existing:
-                swarm.deploy([d for d in drones if d.is_alive() and not _is_offensive(d)],
-                             drones[existing:], base_position)
-            if traffic is not None and len(drones) > existing:
-                traffic.place_new(drones[:existing], drones[existing:], _is_offensive)
-            # Only legacy flight needs the coarse terrain clamp.
-            if traffic is None and _surface is not None and getattr(_surface, "valid", False):
-                for drone in drones:          # 用 drones（含本帧新生成的），避免漏钳
-                    if drone.destroyed:
-                        continue
-                    try:
-                        floor_z = float(_surface.height_at(drone.position[0], drone.position[1])) + 5.0
-                        if float(drone.position[2]) < floor_z:
-                            drone.position[2] = floor_z
-                    except Exception:
-                        pass
+                if swarm is not None and swarm.barrier and len(drones) > existing:
+                    swarm.deploy([d for d in drones if d.is_alive() and not _is_offensive(d)],
+                                 drones[existing:], base_position)
+                if traffic is not None and len(drones) > existing:
+                    traffic.place_new(drones[:existing], drones[existing:], _is_offensive)
+                # Only legacy flight needs the coarse terrain clamp.
+                if traffic is None and _surface is not None and getattr(_surface, "valid", False):
+                    for drone in drones:          # 用 drones（含本帧新生成的），避免漏钳
+                        if drone.destroyed:
+                            continue
+                        try:
+                            floor_z = float(_surface.height_at(drone.position[0], drone.position[1])) + 5.0
+                            if float(drone.position[2]) < floor_z:
+                                drone.position[2] = floor_z
+                        except Exception:
+                            pass
 
             detections = []
-            #雷达模块已移除，进攻方目标全局可知
-            LOGGER.debug("Detected %d objects", len(detections))
             if display is not None:
                 try:
                     display.navigation_stats = traffic.stats() if traffic is not None else {}
@@ -1686,6 +1685,8 @@ def _run_round(config, display):
                     display = None
                     time.sleep(frame_time)
                     continue
+            if ended:
+                break
             elapsed = time.perf_counter() - frame_start
             if display is not None and elapsed < frame_time:
                 time.sleep(frame_time - elapsed)   # GUI 保 30 fps；headless 全速
@@ -1708,7 +1709,7 @@ def _run_round(config, display):
                     display.is_open = False
                     break
                 display.process_commands()
-                time.sleep(.033)
+                time.sleep(.01)
     finally:
         if traffic is not None:
             LOGGER.info("[Navigation] %s", traffic.stats())

@@ -34,7 +34,8 @@ class Cockpit:
         if r.width < 32 or r.height < 32:
             return
         dpi = v.window.theme.font_size / 16
-        layout = ui.layout(r.width, r.height, dpi, self.show_panel, self.console)
+        review = isinstance(getattr(getattr(v, "_history", None), "cursor", None), int)
+        layout = ui.layout(r.width, r.height, dpi, self.show_panel, self.console, review)
         if self.layout == layout:
             return False
         self.layout = layout
@@ -76,7 +77,7 @@ class Cockpit:
             return
         history = getattr(v, "_history", None)
         replay = isinstance(getattr(history, "cursor", None), int)
-        ago = (len(history.frames)-1-history.cursor)/history.fps if replay else 0.
+        elapsed = history.frame.elapsed if replay else v._sim_elapsed
         self.paint(
             "top",
             ui.toolbar,
@@ -85,7 +86,7 @@ class Cockpit:
             v.paused,
             v._round_over,
             self.failed,
-            max(0, int(v._sim_elapsed-ago+1e-6)),
+            max(0, int(elapsed+1e-6)),
             replay,
         )
         self.paint("side", ui.sidebar, self.snapshot)
@@ -95,7 +96,9 @@ class Cockpit:
             dashed=v.enable_dashed_lines,
             panel=self.show_panel,
         )
-        self.paint("bottom", ui.controls, toggles, self.console, self.feedback if self.console else "")
+        timeline = history.timeline() if replay else None
+        self.paint("bottom", ui.controls, toggles, self.console, self.feedback if self.console else "",
+                   timeline, bool(history and history.frames) and not v.requested_map)
 
     def sample(self, drones, hp, force=False):
         now = time.monotonic()
@@ -104,9 +107,9 @@ class Cockpit:
         v = self.view
         self.next_update = now + 0.2
         if self.show_panel:
-            self.snapshot = ui.Snapshot.read(
-                drones, hp, v._pending_radars, v._config or {}, v._fps_current
-            )
+            frame = v._history.frame
+            radars = frame.radars if frame is not None else v._pending_radars
+            self.snapshot = ui.Snapshot.read(drones, hp, radars, v._config or {}, v._fps_current)
         self.render()
 
     def mouse(self, name, event):
@@ -118,9 +121,16 @@ class Cockpit:
         key = self.strips[name].hit(event.x - f.x, event.y - f.y)
         if event.type == g.MouseEvent.Type.BUTTON_DOWN and event.is_button_down(g.MouseButton.LEFT):
             self.pressed = key
+        if self.pressed == "scrub" and "scrub" in self.strips[name].buttons:
+            left, _, right, _ = self.strips[name].buttons["scrub"]
+            fraction = min(1., max(0., (event.x-f.x-left)/max(1, right-left)))
+            # Coalesce drag messages until the next GUI tick.
+            if v._cmd_queue and v._cmd_queue[-1].startswith("scrub "):
+                v._cmd_queue.pop()
+            v._cmd_queue.append(f"scrub {fraction}")
         if event.type == g.MouseEvent.Type.BUTTON_UP:
             pressed, self.pressed = self.pressed, None
-            if key and pressed == key:
+            if key and pressed == key and key != "scrub":
                 self.activate(key)
         if self.hover != key:
             self.hover = key
@@ -140,12 +150,16 @@ class Cockpit:
             if key == "panel":
                 self.show_panel = not self.show_panel
                 if self.show_panel:
-                    self.sample(v._last_drones, v._last_health, True)
+                    v._sample_displayed()
             else:
                 self.console = not self.console
             v.window.set_needs_layout()
             if not self.console:
                 v.window.set_focus_widget(v.scene_widget)
+        elif key == "review":
+            if self.console:
+                self.activate("console")
+            v._cmd_queue.append("live" if v._history.cursor is not None else "seek 5")
         elif key == "run":
             v._submit_cmd()
         elif key == "paste":

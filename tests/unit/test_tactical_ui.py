@@ -41,6 +41,21 @@ class TacticalUITest(TestCase):
                             for u, v in ((x, y), ((x + r) // 2, (y + b) // 2), (r - 1, b - 1)):
                                 self.assertEqual(strip.hit(u, v), key)
 
+    def test_replay_timeline_is_clickable_without_overlapping_layers(self):
+        from Visual.flight_history import Timeline
+        toggles = dict(paths=True, trails=False, dashed=False, panel=True)
+        timeline = Timeline(123, 299, 30., True, 2., ((8, "base"), (100, "radar"), (201, "loss")))
+        for width, height, dpi in [(600, 440, 1), (810, 560, 1.5), (1540, 1000, 1.5), (1920, 1080, 1)]:
+            layout = ui.layout(width, height, dpi, review=True)
+            strip = ui.controls(layout.bottom, layout.scale, None, toggles, False, "", timeline)
+            for name in ("hold", "previous", "next", "speed", "scrub", "review", "trails", "console"):
+                x, y, r, b = strip.buttons[name]
+                self.assertEqual(strip.hit(x, y), name)
+                self.assertEqual(strip.hit(r-1, b-1), name)
+                self.assertLessEqual(r, width)
+                self.assertLessEqual(b, strip.image.height)
+            self.assertGreater(strip.buttons["scrub"][2]-strip.buttons["scrub"][0], width*.25)
+
     def test_map_controls_during_loading_pause_and_round_end(self):
         rect = (0, 0, 1000, 64)
 

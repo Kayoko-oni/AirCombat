@@ -56,6 +56,69 @@ class MapNavigationTest(unittest.TestCase):
         history.live()
         self.assertIsNone(history.cursor)
 
+    def test_replay_preserves_radar_health_effects_and_event_markers(self):
+        from Visual.effects import Explosion
+        from Visual.flight_history import FlightHistory
+        from drones.base_drone import BaseDrone
+        history = FlightHistory(10, 1)
+        a = BaseDrone("a", "ScoutDrone")
+        a._guard_post = [1., 2., 3.]
+        radar = SimpleNamespace(name="east", position=[10., 0., 5.], is_alive=lambda: True)
+        history.capture([a], 200, radars=[radar], yaw={"drone_a": 1.5})
+        a.position[0] = 20.
+        a._guard_post[0] = 7.
+        radar.position[0] = 80.
+        radar.is_alive = lambda: False
+        history.capture([a], 200, radars=[radar])
+        event = Explosion(.3, (12., 0., 40.))
+        history.capture([], 200, radars=[radar], effects=[event])
+        history.capture([], 175, radars=[radar])
+        history.seek(100, False)
+        self.assertEqual(history.timeline().markers, ((1, "radar"), (2, "loss"), (3, "base")))
+        self.assertTrue(history.frame.radars[0].is_alive())
+        self.assertEqual(history.frame.radars[0].position[0], 10.)
+        fleet, hp = history.read(True)
+        self.assertEqual((hp, fleet[0]._recorded_yaw, fleet[0]._guard_post[0]), (200., 1.5, 1.))
+        history.step(2)
+        self.assertEqual(history.frame.effects, (event,))
+        self.assertFalse(history.frame.radars[0].is_alive())
+        history.step(20)
+        self.assertEqual(history.frame.health, 175)
+
+    def test_replay_clock_speed_and_exact_end_frame(self):
+        from Visual.flight_history import FlightHistory
+        history = FlightHistory(10, 3)
+        with self.assertRaises(ValueError):
+            history.seek(5., False)
+        for i in range(32):
+            history.capture([], i)
+        history.seek(2., True)
+        self.assertEqual(history.frame.health, 11)
+        history.capture([], 42.)
+        self.assertFalse(history.tick(1.))
+        self.assertFalse(history.tick(1.08))
+        self.assertTrue(history.tick(1.4))
+        self.assertEqual(history.frame.health, 15)
+        history.change_rate()
+        history.tick(2.)
+        history.tick(2.2)
+        self.assertEqual((history.rate, history.frame.health), (2., 19))
+        history.change_rate()
+        history.tick(3.)
+        history.tick(3.6)
+        self.assertEqual((history.rate, history.frame.health), (.5, 22))
+        history.step(-1)
+        self.assertFalse(history.playing)
+        history.toggle()
+        history.tick(4.)
+        history.tick(10.)
+        self.assertFalse(history.playing)
+        self.assertEqual(history.frame.health, 31)
+        history.toggle()
+        self.assertEqual(history.frame.health, 2)
+        history.live()
+        self.assertIsNone(history.timeline())
+
     @patch.dict(os.environ, {"AIRCOMBAT_SCENE": "coast"})
     def test_map_selection_ignores_startup_overlay(self):
         path = Path(main.__file__).with_name("config.yaml")
