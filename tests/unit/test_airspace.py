@@ -8,7 +8,7 @@ import numpy as np
 
 from algorithms.airspace import Airspace, length
 from algorithms.cbs_pathplan import cbs_velocity_window, _velocity_conflict
-from algorithms.traffic import Traffic
+from algorithms.traffic import Route, Traffic
 from drones.base_drone import BaseDrone
 from utils.map_grid import MapGrid
 
@@ -182,6 +182,39 @@ class FlightTest(unittest.TestCase):
             nav.advance(d, 1/30)
         self.assertLess(d.velocity[0], 0.)
         self.assertEqual(d._cbs_goal, (-40., 0., 50.))
+
+    def test_distant_reassignment_respects_cruise_turn_limit(self):
+        nav = Traffic(Airspace(MapGrid([])), 1/30, dict(turn_rate_deg=180., acceleration=100.))
+        d = BaseDrone("d", "test", [0., 0., 60.], [30., 0., 0.], max_speed=30.)
+        target = BaseDrone("a", "test", [-200., 0., 60.])
+        for tick in range(55):
+            start = tuple(d.velocity)
+            nav.request(d, target.position, 1, target)
+            nav.step(tick/30)
+            nav.advance(d, nav.dt)
+            dot = sum(a*b for a, b in zip(start, d.velocity))
+            self.assertGreaterEqual(dot, .9945*hypot(*start)*hypot(*d.velocity)-1e-6)
+            self.assertLessEqual(dist(start, d.velocity), 100/30+1e-6)
+        self.assertLess(d.velocity[0], -20.)
+        self.assertLess(dist(d.position, target.position), 200.)
+
+    def test_late_wing_clears_roof_without_reversing_to_previous_bend(self):
+        nav = Traffic(wall(40., True), 1/30, dict(climb_rate=22., turn_rate_deg=180.))
+        d = BaseDrone("wing", "test", [46., 55., 42.], [24., 0., 0.], max_speed=30.)
+        goal = (95., 55., 25.)
+        d._slot_velocity = (24., 0., -3.)
+        nav.routes[id(d)] = Route([(5., 55., 42.), (44., 55., 46.),
+                                   (65., 55., 46.), goal], goal, 0.)
+        for tick in range(36):
+            pos = tuple(d.position)
+            nav.request(d, goal, 0)
+            nav.step(tick/30)
+            nav.advance(d, nav.dt)
+            self.assertTrue(nav.space.clear(pos, d.position))
+            self.assertGreaterEqual(d.velocity[0], 0.)
+            self.assertLessEqual(abs(d.velocity[2]), 22.+1e-8)
+        self.assertGreater(d.position[0], 65.)
+        self.assertEqual(nav.stops, 0)
 
     def test_slow_follow_and_sudden_stop(self):
         nav = Traffic(Airspace(grid()), 1/30, {})
@@ -369,7 +402,6 @@ class FlightTest(unittest.TestCase):
         self.assertTrue(all(hypot(*w) <= .71 for _, w in _velocity_options(v, 30., 4., .65)))
 
     def test_repair_leg_at_wall_instead_of_stopping(self):
-        from algorithms.traffic import Route
         nav = Traffic(wall(40., True), 1/30, {"climb_rate": 22.})
         d = BaseDrone("fly", "test", [49.99, 55., 42.], [20., 0., 0.])
         start = tuple(d.position)

@@ -1,6 +1,6 @@
 """Rolling-horizon flight control for the simulator. No per-drone map copies."""
 from dataclasses import dataclass
-from math import dist
+from math import dist, hypot
 from time import perf_counter
 
 import numpy as np
@@ -301,8 +301,14 @@ class Traffic:
         # Once a shortcut passes a bend, never steer back to that old bend.
         # Near a crest, proximity alone does not authorize skipping the climb.
         radius = max(2., speed*.38)
-        while k+1 < len(points) and dist(pos, points[k]) < radius:
-            if not self.space.clear(pos, points[k+1]):
+        while k+1 < len(points):
+            a, b = points[k], points[k+1]
+            if dist(pos, a) >= radius:
+                # A displaced formation can pass a backup waypoint outside its
+                # capture radius. Skip it only with a clear forward connection.
+                if (pos[0]-a[0])*(b[0]-a[0]) + (pos[1]-a[1])*(b[1]-a[1]) <= 0.:
+                    break
+            if not self.space.clear(pos, b):
                 break
             k += 1
         route.index = k
@@ -520,8 +526,13 @@ class Traffic:
         slow = near & (distance < 2.) & (target_speed < .35*caps)
         slow &= np.einsum("ij,ij->i", prev, prev) < (.35*caps)**2
         moving_away = pursuit & (~slow | (target_speed == 0.)) & (np.einsum("ij,ij->i", prev, delta) < 0.)
-        prev[moving_away] = 0.
+        # A distant reassignment has room for a real turn. Keep the incoming
+        # heading for the yaw limiter and slow down as the new leg is acquired.
+        turning = moving_away & (distance > caps*self.horizon) & (self.turn_step > 0.)
+        prev[moving_away & ~turning] = 0.
         velocity = prev + self.blend*(desired-prev)
+        if turning.any():
+            velocity[turning] = .6*desired[turning]
         # Slot and sidestep commands already vary continuously with game time.
         # Feed them through the normal turn, acceleration and clearance limits.
         for i, (drone, _, team, _) in enumerate(batch):
@@ -553,6 +564,11 @@ class Traffic:
             velocity *= np.minimum(1., self.climb_rate/np.maximum(np.abs(velocity[:, 2]), 1e-9))[:, None]
         teams = np.asarray(teams)
         direct = np.asarray([a == b for a, b in zip(aims, goals)])
+        # Preview only cruise motion. CBS and the final sweep see the revised
+        # velocity, and the unplanned movement path in advance() stays intact.
+        if not space.bands:
+            for i in np.flatnonzero((distance > caps*self.dt) & (~direct | turning | (teams == 0))):
+                velocity[i] = self._terrain_velocity(positions[i], velocity[i].tolist(), goals[i])
         self._settle(velocity, teams, goals, direct, drift, distance, caps)
         budget, coordinated = self.conflict_budget, None
         # Only short legs to distinct stationary goals can use a synchronized turn.
@@ -577,6 +593,33 @@ class Traffic:
             drone.set_velocity(velocity[i].tolist())
             self.commands[id(drone)] = (positions[i], tuple(drone.velocity))
 
+    def _terrain_velocity(self, pos, velocity, goal):
+        """Lift an incoming velocity over the next roof without reversing course."""
+        x, y, z = pos
+        vx, vy, vz = velocity
+        speed = hypot(vx, vy, vz)
+        span = min(.4, dist(pos, goal)/max(speed, 1e-8))
+        if span <= self.dt or min(z, z+vz*span) >= self.space.peak:
+            return velocity
+        end = (x+vx*span, y+vy*span)
+        if not (self.space.x0 <= end[0] <= self.space.x1 and self.space.y0 <= end[1] <= self.space.y1):
+            return velocity
+        dz = vz*span
+        # When climbing, clear a roof on entry. When descending, stay above
+        # it until the exit. Uniform scaling preserves the resulting slope.
+        for lo, hi, floor in self.space.spans(pos, end):
+            gap = floor-z
+            fraction = lo if gap > 0. else hi
+            if dz*fraction+1e-6 < gap:
+                dz = gap/max(1e-8, fraction)
+        if dz <= vz*span:
+            return velocity
+        up = dz/span
+        factor = min(1., speed/max(1e-8, hypot(vx, vy, up)))
+        if self.climb_rate and up > self.climb_rate:
+            factor = min(factor, self.climb_rate/up)
+        return [vx*factor, vy*factor, up*factor]
+
     def _static_step(self, drone, pos, velocity, dt):
         if self.climb_rate and abs(velocity[2]) > self.climb_rate:
             factor = self.climb_rate/abs(velocity[2])
@@ -587,6 +630,11 @@ class Traffic:
         # Retry the original leg *before* checking teammate separation.
         route = self.routes.get(id(drone))
         if route and route.points:
+            # A lagging wing can start its descent while still above the roof.
+            # Keep the horizontal component if cancelling the descent is enough.
+            if velocity[2] < 0. and (velocity[0] or velocity[1]):
+                if self.space.clear(pos, (*step[:2], pos[2])):
+                    return [*velocity[:2], 0.]
             wp = route.points[route.index]
 
             def toward(point):
