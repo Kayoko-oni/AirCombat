@@ -68,6 +68,36 @@ class FlightTest(unittest.TestCase):
         for a, b in zip(route, route[1:]):
             self.assertTrue(space.clear(a, b))
 
+    def test_descent_on_exact_boundary_stays_in_destination_column(self):
+        g = MapGrid([], bounds=(0., 0., 10., 10.), cell_size=1.)
+        g.obstacle_grid[1, 7] = True
+        g.obstacle_height[1, 7] = 60.
+        space = Airspace(g)
+        a, b = (1., .5, 10.), (1.5, 8., 24.)
+        path = space.over(a, b)
+        self.assertEqual(path[-2][:2], b[:2])
+        self.assertTrue(all(space.clear(u, v) for u, v in zip(path, path[1:])))
+
+    def test_taut_vertical_track_keeps_bends_and_removes_dips(self):
+        track = [(0., 0., 10.), (10., 0., 40.), (10., 15., 8.),
+                 (25., 15., 50.), (35., 15., 10.)]
+        lifted = Airspace._tauten(track)
+        self.assertEqual(lifted[2], (10., 15., 45.))
+        self.assertTrue(all(a[:2] == b[:2] and a[2] <= b[2] for a, b in zip(track, lifted)))
+        self.assertLess(length(lifted), length(track))
+
+    def test_lateral_search_on_a_long_corridor_avoids_two_towers(self):
+        g = MapGrid([], bounds=(0., 0., 400., 200.), cell_size=5.)
+        g.obstacle_grid[12:18, 12:23] = True
+        g.obstacle_grid[40:55, 12:26] = True
+        g.obstacle_height[g.obstacle_grid] = 210.
+        space = Airspace(g)
+        a, b = (5., 100., 30.), (395., 100., 30.)
+        path = space.route(a, b, perf_counter()+1.)
+        self.assertEqual((path[0], path[-1]), (a, b))
+        self.assertLess(length(path), 1.04*dist(a, b))
+        self.assertTrue(all(space.clear(u, v) for u, v in zip(path, path[1:])))
+
     def test_ceiling_and_bounds(self):
         space = wall(400., True)
         self.assertEqual(space.route(self.a, self.b, perf_counter()+1), [])

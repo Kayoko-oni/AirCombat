@@ -134,9 +134,12 @@ class Airspace:
         t = 0.
         while 0 <= i < self.width and 0 <= j < self.height:
             stop = min(tx, ty, 1.)
-            yield t, stop, i, j
             if stop >= 1. - 1e-12:
+                # An accumulated grid step can land one ULP before the goal.
+                # Keep a final vertical descent in the actual destination cell.
+                yield t, 1., i, j
                 return
+            yield t, stop, i, j
             if abs(tx - ty) < 1e-12:
                 yield stop, stop, i+sx, j
                 yield stop, stop, i, j+sy
@@ -224,8 +227,14 @@ class Airspace:
                     push(lo, top)
                     push(hi, top)
         push(1., b[2])
-        return [a] + [(a[0]+t*(b[0]-a[0]), a[1]+t*(b[1]-a[1]), z)
-                      for t, z in hull[1:-1]] + [b]
+        path = [a]
+        for t, z in hull[1:-1]:
+            point = ((*b[:2], z) if t == 1. else
+                     (a[0]+t*(b[0]-a[0]), a[1]+t*(b[1]-a[1]), z))
+            if point != path[-1] and point != b:
+                path.append(point)
+        path.append(b)
+        return path
 
     def _bypasses(self, a, b, profile, deadline):
         """Try a short lateral offset near the highest obstruction.
@@ -251,7 +260,7 @@ class Airspace:
             if first and perf_counter() < deadline:
                 second = self.over(mid, b)
                 if second:
-                    yield first + second[1:]
+                    yield self._tauten(first + second[1:])
 
     def route(self, start, goal, deadline):
         """Use the direct distance as a lower bound for spending time on alternatives."""
@@ -275,8 +284,9 @@ class Airspace:
                 candidate = [a, enter, leave, b]
             else:
                 candidate = self._detour(a, b, level, deadline)
-            if candidate and length(candidate) < cost:
-                best, cost = candidate, length(candidate)
+            trial = length(candidate) if candidate else inf
+            if trial < cost:
+                best, cost = candidate, trial
         if under:
             return best
         if len(best) == 2 or cost <= direct*1.015:
@@ -300,25 +310,55 @@ class Airspace:
             if perf_counter() >= deadline:
                 break
             candidate = self._detour(a, b, level, deadline)
-            if candidate and length(candidate) < cost:
-                best, cost = candidate, length(candidate)
+            trial = length(candidate) if candidate else inf
+            if trial < cost:
+                best, cost = candidate, trial
                 if cost <= direct*1.015:
                     break
         return best
 
+    @staticmethod
+    def _tauten(points):
+        """Remove intermediate descents along a fixed XY track before testing shortcuts."""
+        if len(points) < 4:
+            return points
+        along = [0.]
+        hull = [0]
+        for i in range(1, len(points)):
+            p, q = points[i-1], points[i]
+            along.append(along[-1]+dist(p[:2], q[:2]))
+            while len(hull) > 1:
+                j, k = hull[-2], hull[-1]
+                left = (points[k][2]-points[j][2])*(along[i]-along[k])
+                right = (q[2]-points[k][2])*(along[k]-along[j])
+                if left > right+1e-9:
+                    break
+                hull.pop()
+            hull.append(i)
+        path = [points[0]]
+        for i, j in zip(hull, hull[1:]):
+            dz = points[j][2]-points[i][2]
+            for k in range(i+1, j):
+                z = points[i][2]+dz*(along[k]-along[i])/max(along[j]-along[i], 1e-9)
+                path.append((*points[k][:2], max(z, points[k][2])))
+            path.append(points[j])
+        return path
+
     def _detour(self, a, b, level, deadline):
         if level not in self.layers:
             blocked = ~self.passages[level] if level in self.passages else self.floors > level
+            padded = np.ones((self.width+2, self.height+2), dtype=bool)
+            padded[1:-1, 1:-1] = blocked
             self.layers[level] = SimpleNamespace(width=self.width, height=self.height,
-                                                  _occ_flat=blocked.tobytes())
+                                                 _bordered=padded.tobytes())
         start_cell, end_cell = self.grid.world_to_grid(*a[:2]), self.grid.world_to_grid(*b[:2])
         layer = self.layers[level]
-        if layer._occ_flat[start_cell[0]*self.height+start_cell[1]]:
-            return []
         remaining = deadline - perf_counter()
         if remaining <= 0:
             return []
-        cells = _a_star_cells(start_cell, end_cell, layer, remaining, metric=True)
+        # The search supplies a corridor. Compare candidates by their actual
+        # 3D length, never by the weighted priority used to find them.
+        cells = _a_star_cells(start_cell, end_cell, layer, remaining, metric=True, weight=1.5)
         if not cells or len(cells) < 3:
             return []
         # Pull the string using actual world coordinates; never trust a shortcut
@@ -333,10 +373,17 @@ class Airspace:
         i = 0
         while i < len(via)-1:
             j = len(via)-1
-            while j > i and perf_counter() < deadline:
-                if self.clear(via[i], via[j]):
-                    break
-                j -= 1
+            if not self.clear(via[i], via[j]):
+                # Binary search need only find a visible vertex. Visibility can be
+                # nonmonotonic, so verify each segment before appending it.
+                lo, hi = i, j
+                while hi-lo > 1:
+                    mid = (lo+hi)//2
+                    if self.clear(via[i], via[mid]):
+                        lo = mid
+                    else:
+                        hi = mid
+                j = lo
             if j == i or perf_counter() >= deadline:
                 return []
             result.append(via[j])
@@ -345,8 +392,7 @@ class Airspace:
             if not self.clear(a, via[0]) or not self.clear(via[-1], b):
                 return []
             return [a, *result, b]
-        # Start with a linear height profile. Lift each leg over intermediate
-        # roofs, then remove redundant bends whenever the direct chord is clear.
+        # A level search only determines XY. Lift the whole track over the roofs.
         total = sum(dist(p[:2], q[:2]) for p, q in zip(result, result[1:]))
         travelled = 0.
         path = [a]
@@ -357,8 +403,10 @@ class Airspace:
             leg = self.over(path[-1], end)
             if not leg:
                 return []
-            for wp in leg[1:]:
-                while len(path) >= 2 and self.clear(path[-2], wp):
-                    path.pop()
-                path.append(wp)
-        return path
+            path.extend(leg[1:])
+        smooth = [a]
+        for wp in self._tauten(path)[1:]:
+            while len(smooth) >= 2 and self.clear(smooth[-2], wp):
+                smooth.pop()
+            smooth.append(wp)
+        return smooth

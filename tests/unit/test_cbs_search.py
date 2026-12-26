@@ -1,5 +1,7 @@
 """CBS 行为回归，使用纯 Python 网格，不需要 Open3D。"""
+from math import dist
 import random
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
@@ -44,6 +46,24 @@ def reachable(grid, start, goal, vertices, edges, horizon):
 
 
 class SearchTest(unittest.TestCase):
+    def test_metric_grid_and_padded_layer_agree_at_edges_and_corners(self):
+        rng = random.Random(820)
+        cells = [(x, y) for x in range(7) for y in range(5)]
+        for _ in range(50):
+            grid = Grid(7, 5, set(rng.sample(cells[1:-1], 8)))
+            padded = bytes(int(x < 0 or y < 0 or x >= 7 or y >= 5 or (x, y) in grid.walls)
+                           for x in range(-1, 8) for y in range(-1, 6))
+            layer = SimpleNamespace(width=7, height=5, _bordered=padded)
+            costs = []
+            for source in (grid, layer):
+                path = cbs._a_star_cells((0, 0), (6, 4), source, metric=True)
+                if path:
+                    self.assertEqual((path[0], path[-1]), ((0, 0), (6, 4)))
+                    for a, b in zip(path, path[1:]):
+                        self.assertTrue(legal_step(grid, a, b, 0, [], []))
+                costs.append(sum(map(dist, path, path[1:])) if path else None)
+            self.assertEqual(*costs)
+
     def test_wait_at_start(self):
         path = cbs._a_star_on_grid((0, 0), (2, 0), Grid(3, 1), [(1, 0, 1, 1)])
         self.assertEqual(path, [(0, 0), (0, 0), (1, 0), (2, 0)])

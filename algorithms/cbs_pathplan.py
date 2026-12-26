@@ -109,68 +109,77 @@ def _flat_occupancy(map_grid) -> Optional[bytes]:
     return flat
 
 
-def _a_star_cells(start: Cell, goal: Cell, map_grid,
-                  time_limit_s: float = 0.05, *, metric=False) -> Optional[List[Cell]]:
-    """无约束单机 A*：只按格子去重，用于初始解和 a_star_plan_world。
-
-    无约束时不存在"等一会儿再走"的必要，因此不进入时间维，速度快很多。
-    """
+def _a_star_cells(start: Cell, goal: Cell, map_grid, time_limit_s: float = 0.05,
+                  *, metric=False, weight=1.) -> Optional[List[Cell]]:
+    """无时间约束的单机 A*。CBS 以步数计价，水平绕行以实际距离计价。"""
+    deadline = time.perf_counter() + time_limit_s
     w, h = map_grid.width, map_grid.height
-    flat = _flat_occupancy(map_grid)
-    if flat is not None:
-        def is_wall(gx: int, gy: int) -> bool:
-            return flat[gx * h + gy]
-    else:
-        is_wall = map_grid.is_grid_occupied
-    if not (0 <= goal[0] < w and 0 <= goal[1] < h) or is_wall(*goal):
+    if any(not (0 <= x < w and 0 <= y < h) for x, y in (start, goal)):
+        return None
+    # 高度层外沿多一格实墙，扩展时无需反复计算坐标和边界。
+    # 兼容仅提供 is_grid_occupied 的自定义网格，不为它们展开整张地图。
+    walls = getattr(map_grid, "_bordered", None)
+    stride = h+2
+    if walls is None:
+        flat = _flat_occupancy(map_grid)
+        is_wall = map_grid.is_grid_occupied if flat is None else lambda x, y: flat[x*h+y]
+        if is_wall(*goal):
+            return None
+    first = (start[0]+1)*stride + start[1]+1
+    tx, ty = goal[0]+1, goal[1]+1
+    last = tx*stride + ty
+    if walls is not None and (walls[first] or walls[last]):
         return None
 
-    def heuristic(cell: Cell) -> float:
-        dx, dy = abs(cell[0] - goal[0]), abs(cell[1] - goal[1])
-        if metric:  # Physical distance: consistent octile heuristic.
-            return max(dx, dy) + (2**.5-1)*min(dx, dy)
-        return max(dx, dy) * _H_WEIGHT
-
-    openq = [(heuristic(start), 0, start)]
-    best_g: Dict[Cell, float] = {start: 0}
-    came: Dict[Cell, Cell] = {}
-    # 静态加权搜索只扩展每格一次，避免长墙附近反复重开。
-    expanded = set()
-    t_begin = time.perf_counter()
+    # corner 为对角移动时两相邻正交格的偏移，防止穿过建筑拐角。
+    offsets = [(dx*stride+dy, dy if dx and dy else 0, 2**.5 if metric and dx and dy else 1)
+               for dx, dy in _OFFSETS[:-1]]
+    openq = [(0., 0, first)]
+    best = {first: 0}
+    came = {}
     pops = 0
-
     while openq:
         pops += 1
-        if (pops & 15) == 0 and time.perf_counter() - t_begin > time_limit_s:
+        if (pops & 15) == 0 and time.perf_counter() >= deadline:
             return None
         _, neg_g, cell = heapq.heappop(openq)
-        g = -neg_g
-        if cell == goal:
-            path = [cell]
-            while cell in came:
+        if cell == last:
+            path = [goal]
+            while cell != first:
                 cell = came[cell]
-                path.append(cell)
+                x, y = divmod(cell, stride)
+                path.append((x-1, y-1))
             path.reverse()
             return path
-        if g > best_g.get(cell, _INF_T):
+        g = -neg_g
+        if g > best[cell]:
             continue
-        expanded.add(cell)
-        for dx, dy in _OFFSETS:
-            if dx == 0 and dy == 0:
+        best[cell] = -1  # 边权均为正，同一格只扩展一次
+        for step, corner, cost in offsets:
+            dst = cell+step
+            ng = g+cost
+            if ng >= best.get(dst, _INF_T):
                 continue
-            nx, ny = cell[0] + dx, cell[1] + dy
-            if not (0 <= nx < w and 0 <= ny < h) or is_wall(nx, ny):
-                continue
-            if dx and dy and (is_wall(cell[0] + dx, cell[1]) or is_wall(cell[0], cell[1] + dy)):
-                continue
-            ng = g + (2**.5 if metric and dx and dy else 1)
-            if (nx, ny) in expanded or ng >= best_g.get((nx, ny), _INF_T):
-                continue
-            best_g[(nx, ny)] = ng
-            came[(nx, ny)] = cell
-            # f 相同时优先扩展更深的节点（-ng）；对角加极小罚值，让同代价路径更直
-            diag_eps = _DIAG_EPS if (not metric and dx and dy) else 0.0
-            heapq.heappush(openq, (ng + heuristic((nx, ny)) + diag_eps, -ng, (nx, ny)))
+            if walls is not None:
+                if walls[dst] or (corner and (walls[cell+corner] or walls[dst-corner])):
+                    continue
+                x, y = divmod(dst, stride)
+            else:
+                x, y = divmod(dst, stride)
+                if not (1 <= x <= w and 1 <= y <= h) or is_wall(x-1, y-1):
+                    continue
+                if corner and (is_wall(cell//stride-1, y-1) or is_wall(x-1, y-corner-1)):
+                    continue
+            best[dst] = ng
+            came[dst] = cell
+            a, b = abs(tx-x), abs(ty-y)
+            if metric:
+                # 八方向距离下界。weight=1 保持精确，限时绕行可加权。
+                diagonal = 2**.5-1
+                heuristic = weight*(a+diagonal*b if a >= b else b+diagonal*a)
+            else:
+                heuristic = _H_WEIGHT*max(a, b) + (_DIAG_EPS if corner else 0)
+            heapq.heappush(openq, (ng+heuristic, -ng, dst))
     return None
 
 
