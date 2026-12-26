@@ -211,6 +211,7 @@ class Traffic:
         self.climb_rate = max(0., config.get("climb_rate", 0.))
         self.routes = {}
         self.requests = []
+        self.cruise_speeds = {}
         self.tracks = {}
         self.plans = 0
         self.reused = 0
@@ -246,8 +247,13 @@ class Traffic:
             drone.position[:] = x, y, z
             peers.append(drone.position)
 
-    def request(self, drone, goal, team, target=None):
+    def request(self, drone, goal, team, target=None, *, cruise_speed=None):
+        echo = getattr(target, "_afterimage", None)
+        if team == 1 and echo is not None:
+            goal, target = echo, None
         self.requests.append((drone, tuple(goal[:3]), team, target))
+        if cruise_speed is not None:
+            self.cruise_speeds[id(drone)] = max(0., min(drone.max_speed, cruise_speed))
 
     def _cruise(self, previous, velocity, cruise):
         """Smooth cruise commands. Braking, avoidance and clearance take priority."""
@@ -409,6 +415,13 @@ class Traffic:
                 # A new fixed destination invalidates its old route immediately.
                 route = None
                 drone._cbs_path = drone._cbs_goal = None
+            if team == 0 and getattr(drone, "_slot_route", None):
+                path, drone._slot_route = drone._slot_route, None
+                # Spawn separation may have lifted a wing since the V was built.
+                if path[0] == pos and path[-1] == goals[-1]:
+                    route = Route(path, goals[-1], now)
+                    drone._cbs_path, drone._cbs_goal = path, goals[-1]
+                    self.reused += 1
             if team == 1:
                 # Sample the live endpoint independently of the expensive route refresh.
                 end = goals[-1]
@@ -487,7 +500,13 @@ class Traffic:
         distance = np.linalg.norm(delta, axis=1)
         final = np.asarray(terminal)
         gain = np.where(final, min(1/self.dt, 6.), 1/self.dt)
-        desired = delta * np.minimum(gain, caps/np.maximum(distance, 1e-9))[:, None]
+        # Formation pace is a cruise preference. Avoidance retains the full speed range.
+        cruise = caps
+        if self.cruise_speeds:
+            cruise = np.asarray([self.cruise_speeds.get(id(item[0]), limit)
+                                 for item, limit in zip(batch, speeds)])
+            self.cruise_speeds.clear()
+        desired = delta * np.minimum(gain, cruise/np.maximum(distance, 1e-9))[:, None]
         # Near a moving endpoint damp relative motion, not world velocity.
         # For constant target velocity the uncapped error becomes (1-gain*dt)*error.
         pursuit = np.asarray(tracking)
@@ -503,6 +522,17 @@ class Traffic:
         moving_away = pursuit & (~slow | (target_speed == 0.)) & (np.einsum("ij,ij->i", prev, delta) < 0.)
         prev[moving_away] = 0.
         velocity = prev + self.blend*(desired-prev)
+        # Slot and sidestep commands already vary continuously with game time.
+        # Feed them through the normal turn, acceleration and clearance limits.
+        for i, (drone, _, team, _) in enumerate(batch):
+            if team != 0:
+                continue
+            slot = getattr(drone, "_slot_velocity", None)
+            dodge = getattr(drone, "_dodge_velocity", None)
+            if slot is not None:
+                velocity[i] = desired[i] = slot
+            if dodge is not None:
+                velocity[i, :2] = desired[i, :2] = dodge
         # Brake near endpoints, even when the previous command was at full speed.
         close = (distance < caps*self.dt*2) | (final & (distance < .15*caps))
         close |= near

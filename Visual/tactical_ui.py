@@ -3,6 +3,7 @@
 from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
+from math import ceil, hypot
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -87,6 +88,11 @@ class Snapshot:
     reach: int = 650
     fps: int = 0
     plans: int = 0
+    squads: tuple = ()
+    posts: tuple = ()
+    formations: bool = False
+    ring: float = 0.
+    flashes: int = 0
 
     @classmethod
     def read(cls, drones, base_health, radars, config, fps):
@@ -95,16 +101,42 @@ class Snapshot:
         base = config.get("base", {})
         pos = base.get("position", (0, 0))
         hp = base_health / max(1.0, float(base.get("health", 100)))
-        span = config.get("simulation", {}).get("spawn_band", ())
-        reach = max(650, int(max(span or [0])) + 40)
-        contacts = tuple((round(d.position[0]), round(d.position[1]), d.drone_type) for d in alive)
+        sim = config.get("simulation", {})
+        rect = sim.get("spawn_rect")
+        if rect:
+            x0, x1, y0, y1, margin = rect
+            extent = max(pos[0]-x0, x1-pos[0], pos[1]-y0, y1-pos[1]) + 2*margin
+        else:
+            extent = max(sim.get("spawn_band") or [600]) + max(abs(pos[0]), abs(pos[1]))
+        reach = 50*ceil((extent+10)/50)
+        groups, posts, contacts, squads = {}, [], [], []
+        flashes = 0
+        for d in alive:
+            team = getattr(d, "_squad_id", None)
+            post = getattr(d, "_guard_post", None)
+            active = getattr(d, "_afterimage", None) is not None
+            flashes += active
+            dot = (round(d.position[0]), round(d.position[1]), d.drone_type, active)
+            if team is None:
+                contacts.append(dot)
+            else:
+                groups.setdefault(team, []).append(dot)
+            if post is not None:
+                posts.append(tuple(post[:2]))
+        for group in groups.values():
+            if len(group) < 2:
+                contacts.extend(group)
+                continue
+            xs, ys, _, active = zip(*group)
+            squads.append((sum(xs)/len(xs), sum(ys)/len(ys), any(active)))
+        options = config.get("formations", {})
         sites = tuple(tuple(r.position[:2]) for r in radars if r.is_alive())
         return cls(
             tuple(counts[t[0]] for t in TYPES),
             max(0.0, min(1.0, hp)),
             sites,
             len(radars),
-            contacts,
+            tuple(contacts),
             tuple(pos[:2]),
             reach,
             round(fps),
@@ -115,6 +147,12 @@ class Snapshot:
                 and getattr(d, "_cbs_path", None) is not None
                 and len(d._cbs_path) >= 2
             ),
+            tuple(squads),
+            tuple(posts),
+            config.get("path_planning", {}).get("height_aware", True)
+            and (options.get("squad_size", 1) > 1 or options.get("barrier", False)),
+            float(options.get("ring_radius", config.get("defense", {}).get("patrol_radius", 120.))),
+            flashes,
         )
 
 
@@ -372,42 +410,83 @@ def controls(rect, scale, hover, toggles, console, feedback):
 
 
 def plot(s, data, y, h):
-    """North-up world coordinates. Both axes use the same metres-to-pixel scale."""
-    cx, cy = s.w / 2, y + h / 2
-    r = min(h / 2 - 10, (s.w - 48) / 2)
-    s.box(16, y, s.w - 32, h, "#0D1925", 7)
-    for n in range(-3, 4):
-        s.box(cx - 1 + n * r / 3, cy - r, 1, 2 * r, "#1B3141")
-        s.box(cx - r, cy + n * r / 3, 2 * r, 1, "#1B3141")
-    for radius in (r / 3, 2 * r / 3, r):
-        s.draw.ellipse(
-            tuple(map(s.px, (cx - radius, cy - radius, cx + radius, cy + radius))),
-            outline="#305063",
-            width=max(1, s.px(1)),
-        )
-    s.text(26, y + 15, "N", 12, SOFT, NUMBERS)
-    s.text(s.w - 24, y + h - 13, f"{data.reach} m", 11, DIM, NUMBERS, "r")
+    """North up. The scale stays fixed during a round, centred on the base."""
+    bg = "#0D1925"
+    width = s.w-32
+    s.box(16, y, width, h, bg, 7)
+    # Supersample just the square scope so that small rotated marks stay legible.
+    size = s.px(min(width, h)-4)
+    k = max(2, ceil(3/s.scale))
+    scope = Image.new("RGB", (size*k, size*k), bg)
+    draw = ImageDraw.Draw(scope)
+    c = size*k//2
+    unit = k*s.scale
+    radius = c-9*unit
+    mark = unit*max(.8, min(1., radius/(105*unit)))
+    scale = radius/data.reach
+    bx, by = data.base
 
     def point(x, z):
-        return cx + r * x / data.reach, cy - r * z / data.reach
+        return round(c+(x-bx)*scale), round(c-(z-by)*scale)
 
-    for x, z, kind in data.contacts:
-        u, v = point(x, z)
-        if abs(u - cx) > r or abs(v - cy) > r:
-            continue
-        if kind in ("ScoutDrone", "InterceptorDrone"):
-            s.box(u - 2, v - 2, 4, 4, BLUE, 2)
-        else:
-            s.draw.polygon(
-                [(s.px(u + dx), s.px(v + dy)) for dx, dy in ((0, -3), (-2.6, 2), (2.6, 2))], RED
-            )
+    def circle(x, z, r, **style):
+        draw.ellipse((x-r, z-r, x+r, z+r), **style)
+
+    def line(p, q, color, weight=1.):
+        draw.line((p, q), fill=color, width=max(1, round(unit*weight)))
+
+    line((c-radius, c), (c+radius, c), "#22394B")
+    line((c, c-radius), (c, c+radius), "#22394B")
+    for r in (radius/2, radius):
+        circle(c, c, r, outline="#294357", width=round(unit))
+    if data.posts:
+        circle(c, c, data.ring*scale, outline="#326588", width=round(unit))
+        for post in data.posts:
+            x, z = point(*post)
+            # Radial marks indicate reserved slots, including those still in transit.
+            u, v = x-c, z-c
+            f = unit/max(1, hypot(u, v))
+            line((x+u*f*2, z+v*f*2), (x+u*f*4, z+v*f*4), "#5497BA", 1.3)
     for site in data.radars:
         x, z = point(*site)
-        s.draw.rectangle(
-            tuple(map(s.px, (x - 3, z - 3, x + 3, z + 3))), outline=ACCENT, width=s.px(1.4)
-        )
-    x, z = point(*data.base)
-    s.draw.polygon([(s.px(x + i), s.px(z + j)) for i, j in ((0, -5), (-5, 0), (0, 5), (5, 0))], TEXT)
+        r = 3*unit
+        draw.rectangle((x-r, z-r, x+r, z+r), fill=bg, outline=ACCENT, width=round(1.3*unit))
+
+    def arrow(x, z, active, squad):
+        # A single triangle or a double chevron faces the base.
+        u, v = c-x, c-z
+        length = max(1, hypot(u, v))
+        u, v = u*mark/length, v*mark/length
+
+        def tip(a, b):
+            return round(x+a*u-b*v), round(z+a*v+b*u)
+
+        color = AMBER if active else RED
+        if squad:
+            for offset in (5, .5):
+                stroke = [tip(offset-3.6, -4.4), tip(offset, 0), tip(offset-3.6, 4.4)]
+                draw.line(stroke, fill=bg, width=round(3.6*mark), joint="curve")
+                draw.line(stroke, fill=color, width=round(2*mark), joint="curve")
+        else:
+            draw.polygon([tip(4, 0), tip(-3, -3.2), tip(-3, 3.2)], fill=color, outline=bg,
+                         width=max(1, round(.65*mark)))
+
+    for x, z, kind, active in data.contacts:
+        p = point(x, z)
+        if kind in ("ScoutDrone", "InterceptorDrone"):
+            circle(*p, 2.55*mark, fill=BLUE, outline=bg, width=round(.75*mark))
+        else:
+            arrow(*p, active, False)
+    for x, z, active in data.squads:
+        arrow(*point(x, z), active, True)
+    d = 5*mark
+    draw.polygon([(c, c-d), (c-d, c), (c, c+d), (c+d, c)], fill=TEXT, outline=bg, width=k)
+    s.image.paste(scope.resize((size, size), Image.Resampling.LANCZOS),
+                  (s.px(s.w/2)-size//2, s.px(y+h/2)-size//2))
+    s.text(26, y+14, "N", 12, SOFT, NUMBERS)
+    s.text(s.w-24, y+h-13, f"{data.reach} m", 11, DIM, NUMBERS, "r")
+    if data.flashes:
+        s.text(s.w-24, y+14, f"{tr('侧闪', 'Dodge')} {data.flashes}", 11, AMBER, BOLD, "r")
 
 
 def sidebar(rect, scale, hover, data):
@@ -419,7 +498,10 @@ def sidebar(rect, scale, hover, data):
     s.text(margin + 26, 24, tr("空域态势", "Airspace"), 16, TEXT, BOLD)
     s.text(w - margin, 25, f"{data.fps} FPS", 13, DIM, NUMBERS, "r")
     # Keep the force counts and infrastructure visible on short displays.
-    plot_h = min(w - 26, h - 370) if h >= 480 and w >= 210 else 0
+    plot_h = min(w - 26, h - 350) if h >= 480 and w >= 210 else 0
+    compact = data.formations and 370 <= h < 514 and w >= 210
+    if compact:
+        plot_h = min(w - 26, h - 264)
     if plot_h:
         plot(s, data, 48, plot_h)
     y = 54 + plot_h
@@ -431,11 +513,21 @@ def sidebar(rect, scale, hover, data):
     ]:
         s.text(x, y + 21, label, 13, color, BOLD)
         s.text(x + 31, y + 23, count, 22 if narrow else 29, color, NUMBERS)
+    if data.formations and h-y >= 176:
+        s.text(margin, y+47, tr(f"编队 {len(data.squads)} 组", f"Squads {len(data.squads)}"), 12, RED)
+        s.text(w/2+10, y+47, tr(f"布防 {len(data.posts)} 架", f"Guard {len(data.posts)}"), 12, BLUE)
+        y += 18
     y += 48
     split = (w - 2 * margin) * (off / (off + defense) if off + defense else 0.5)
     s.box(margin, y, split, 4, RED if off + defense else RULE, 2)
     s.box(margin + split + 2, y, w - 2 * margin - split - 2, 4, BLUE if off + defense else RULE, 2)
-    if h - y >= 220:
+    if compact:
+        labels = ("攻击", "重型", "反辐", "侦察", "拦截") if CHINESE else ("ATK", "TNK", "ARM", "SCT", "INT")
+        for i, (label, kind, count) in enumerate(zip(labels, TYPES, data.counts)):
+            x = margin + (i + .5) * (w - 2 * margin) / len(labels)
+            s.text(x, y + 17, label, 12, kind[3], BOLD, "m")
+            s.text(x, y + 34, count, 15, TEXT, NUMBERS, "m")
+    elif h - y >= 220:
         step = min(43, (h - y - 110) / 5)
         y += 13
         for (key, zh, en, color), number in zip(TYPES, data.counts):

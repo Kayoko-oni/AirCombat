@@ -68,11 +68,24 @@ def run(args):
     space = Airspace.for_fleet(bg.grid, bg.surface, ground+cfg["simulation"]["min_flight_altitude"], nav)
     traffic = Traffic(space, dt, nav)
     drones = []
-    for i in range(args.count):
+    swarm = None
+    if getattr(args, "formations", False):
+        main._apply_scene_scale(cfg, bg.layout_grid, None, surface=bg.surface)
+        main._reset_drone_name_seq()
+        # Keep the count fixed. Special units can self-destruct on contact with a radar.
+        cfg["simulation"].update(max_offensive=args.count//2, anti_radiation_spawn_prob=0.)
+        swarm = main.SwarmController(cfg, space)
+        while len(drones) < args.count//2:
+            main.spawn_random_drone(cfg, drones, cfg["base"]["position"], bg.layout_grid, swarm)
+    for i in range(len(drones), args.count):
         p = space.project((random.uniform(-460, 460), random.uniform(-460, 460),
                            random.uniform(15, 130)))
         factory = create_attack_drone if i < args.count//2 else create_scout_drone
         factory(str(i), list(p), cfg, drones)
+    if swarm:
+        defenders = drones[args.count//2:]
+        swarm.deploy(defenders, defenders, cfg["base"]["position"])
+        traffic.place_new([], drones, main._is_offensive)
     main._reset_assignment_throttle()
     assignment = main._build_assignment_config(cfg)
     target = cfg["base"]["position"]
@@ -80,12 +93,12 @@ def run(args):
     grid = None if bg.surface is not None else bg.layout_grid
     frames, motion = [], []
     segments = [] if getattr(args, "mesh_check", False) else None
-    sharp = unsafe = 0
+    sharp = unsafe = peak_posts = peak_local = 0
     for k in range(args.frames):
         previous = [(tuple(d.position), tuple(d.velocity)) for d in drones]
         t = perf_counter()
         main.update_chase_strategy(drones, target, assignment, grid, base_position=target,
-                                   sim_time=k*dt, traffic=traffic)
+                                   sim_time=k*dt, traffic=traffic, swarm=swarm)
         t1 = perf_counter()
         traffic.step(k*dt)
         for drone in drones:
@@ -93,6 +106,9 @@ def run(args):
         t2 = perf_counter()
         frames.append(1000*(t2-t))
         motion.append(1000*(t2-t1))
+        if swarm:
+            peak_posts = max(peak_posts, len(swarm.posts))
+            peak_local = max(peak_local, len(swarm.locks))
         for d, (pos, v) in zip(drones, previous):
             if segments is not None:
                 segments.append((pos, tuple(d.position)))
@@ -103,6 +119,8 @@ def run(args):
                 sharp += int(dot < math.sqrt(.5)*speed0*speed1)
     geometry = (check_mesh(bg.mesh, segments, space.body_radius, space.half_height)
                 if segments is not None else {})
+    if swarm:
+        geometry.update(squads=swarm.serial, peak_posts=peak_posts, peak_local_chases=peak_local)
     return dict(scene=args.scene, seed=args.seed, agents=len(drones), frames=args.frames,
                 total_ms=dict(zip(("p50", "p95", "p99", "max"),
                                   np.percentile(frames, [50, 95, 99, 100]).round(3).tolist())),
@@ -120,6 +138,7 @@ if __name__ == "__main__":
     parser.add_argument("--count", type=int, default=100)
     parser.add_argument("--frames", type=int, default=300)
     parser.add_argument("--seed", type=int, default=17)
+    parser.add_argument("--formations", action="store_true", help="使用编队出生和环形布防，固定机群不生成特殊机")
     parser.add_argument("--mesh-check", action="store_true", help="独立检查移动中心线与模型交点和机身净空风险")
     options = parser.parse_args()
     if options.count < 2 or options.frames < 1:

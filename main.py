@@ -9,6 +9,7 @@ from pathlib import Path
 import yaml
 
 from Controller.collision_handler import detect_collisions, resolve_collisions, is_offensive_type
+from Controller.swarm_control import SwarmController
 from drones.offensive.attack_drone import AttackDrone
 from drones.offensive.tank_drone import TankDrone
 from drones.offensive.anti_radiation_drone import AntiRadiationDrone
@@ -607,7 +608,7 @@ def _refresh_radar_targets(offensive: list) -> None:
 
 
 def update_chase_strategy(drones, offensive_target_point, assignment_cfg=None, map_grid=None,
-                          base_position=None, sim_time=None, plan_speed=30.0, traffic=None):
+                          base_position=None, sim_time=None, plan_speed=30.0, traffic=None, swarm=None):
     """输入一个无人机实例列表, 让防守方追击根据任务分配得到的目标进攻方, 进攻方追击传入的offensive_target_point
 
     参数说明：
@@ -615,6 +616,7 @@ def update_chase_strategy(drones, offensive_target_point, assignment_cfg=None, m
     - offensive_target_point: 进攻方的公共目标点(即基地坐标)
     - assignment_cfg: 任务分配配置
     - traffic: 批量高度场规划器。未传入时沿用旧版二维 CBS 与逐机跟踪。
+    - swarm: 当前场景的编队与留守状态，随本局结束释放。
     - base_position: 基地坐标 [x,y,z]，用于感知屏蔽计算（屏蔽扇区原点 + 防守方派遣起点）
 
     兼容性：当 map_grid 为 None 时，退化为原有的直接追逐逻辑。
@@ -635,12 +637,15 @@ def update_chase_strategy(drones, offensive_target_point, assignment_cfg=None, m
 
     offensive = [d for d in drones if _is_offensive(d) and d.is_alive()]
     defensive = [d for d in drones if not _is_offensive(d) and d.is_alive()]
-
+    barrier = traffic is not None and swarm is not None and swarm.barrier
+    if traffic is not None and swarm is not None:
+        swarm.play_dodges(offensive, defensive, current_time, offensive_target_point)
 
     # 清理之前的分配标记
     for dd in defensive:
         try:
             dd._assigned_target = None
+            dd._guard_post = None
         except Exception:
             pass
     #先将无人机列表中的所有实例遍历, 将它们分为offensive和defensive两个列表
@@ -673,6 +678,7 @@ def update_chase_strategy(drones, offensive_target_point, assignment_cfg=None, m
         return False
 
     _refresh_radar_targets(offensive)
+    orders = swarm.advance_squads(current_time) if traffic is not None and swarm else {}
     for drone in offensive:
         # S5b：雷达攻击机贴近目标雷达即撞击，随后本帧不再行动
         if isinstance(drone, AntiRadiationDrone):
@@ -689,7 +695,11 @@ def update_chase_strategy(drones, offensive_target_point, assignment_cfg=None, m
             if tp is not None:
                 drone_target = tp
         if traffic is not None:
-            traffic.request(drone, drone_target, 0)
+            if drone.name in orders:
+                waypoint, pace = orders[drone.name]
+                traffic.request(drone, waypoint, 0, cruise_speed=pace)
+            else:
+                traffic.request(drone, drone_target, 0)
             continue
         used_light_plan = False
         if map_grid is not None:
@@ -752,6 +762,9 @@ def update_chase_strategy(drones, offensive_target_point, assignment_cfg=None, m
 
     # -------- 防守方行为 --------
     if not defensive:
+        if barrier:
+            swarm.dispatch([], [], base_position, {})
+            swarm.cover([], base_position)
         return
 
     # S4：所有防守方都参与常规分配
@@ -760,7 +773,16 @@ def update_chase_strategy(drones, offensive_target_point, assignment_cfg=None, m
     # S6a：可见 = 雷达覆盖 ∪ 侦察机探测（按 id 去重；两者都无则失明）
     _seen = set(id(a) for a in _radar_visible(offensive)) | set(
         id(a) for a in _scout_visible(offensive, defensive))
-    visible_offensive = [d for d in offensive if id(d) in _seen]
+    visible_offensive = [d for d in offensive if id(d) in _seen and d.is_alive()]
+    if barrier:
+        # Remove both sides of each local pairing from the regular auction.
+        free_defenders, visible_offensive, local = swarm.dispatch(
+            defensive, visible_offensive, base_position, _assignment_cache["assignment"])
+        for d in defensive:
+            target = local.get(d.name)
+            if target is not None:
+                d._assigned_target = target
+                traffic.request(d, target.position, 1, target=target)
 
     # 拦截机优先分配 EW 无人机（干扰加权）
     if visible_offensive and free_defenders:
@@ -910,6 +932,12 @@ def update_chase_strategy(drones, offensive_target_point, assignment_cfg=None, m
                    if d.is_alive()
                    and getattr(d, "_assigned_target", None) is None
                    and getattr(d, "_path_follower", None) is None]
+    if barrier:
+        posts = swarm.cover(_unassigned, base_position)
+        for d in _unassigned:
+            d._guard_post = posts[d.name]
+            traffic.request(d, d._guard_post, 1)
+        return
     if _unassigned and base_position is not None:
         _patrol_r = _DEFENSE_PATROL_RADIUS
         _intercept_r = _DEFENSE_INTERCEPT_RADIUS
@@ -968,13 +996,8 @@ def update_path_followers(drones, sim_time):
 #=================暂行无人机生成策略，之后要被任务分配算法替代============================================
 
 def spawn_random_drone(config: dict, drones: list, base_position: list = None,
-                       map_grid=None) -> None:
-    """批量生成进攻方无人机（每次 2~4 架），快速达到 max_offensive 上限。
-
-    - AttackDrone/TankDrone 在存在屏蔽扇区时偏向扇区方向生成
-    - 反辐射无人机以较低概率（约 15%）生成
-    - EW 无人机以约 10% 概率生成
-    """
+                       map_grid=None, swarm=None, sim_time=None) -> None:
+    """生成一队普通机和独立的特殊机，关闭编队后沿用每批 2 至 4 架。"""
     if base_position is None:
         base_position = [0.0, 0.0, 0.0]
 
@@ -982,11 +1005,14 @@ def spawn_random_drone(config: dict, drones: list, base_position: list = None,
     sim_cfg = config.get("simulation", {})
     max_offensive = int(sim_cfg.get("max_offensive", 6))
     remaining_slots = max_offensive - len(offensive)
+    if swarm is not None and swarm.wait_for_wave(remaining_slots, max_offensive, sim_time):
+        return
     if remaining_slots <= 0:
         return
 
-    # 批量生成：每次 2~4 架，但不超过剩余名额
-    burst_count = min(random.randint(2, 4), remaining_slots)
+    grouped = swarm is not None and swarm.size > 1
+    limit = 2*swarm.size if grouped else random.randint(2, 4)
+    burst_count = min(limit, remaining_slots)
     ard_prob = float(config.get("simulation", {}).get("anti_radiation_spawn_prob", 0.15))
 
     def _random_border_position():
@@ -1026,24 +1052,29 @@ def spawn_random_drone(config: dict, drones: list, base_position: list = None,
                 pass
         return [x, y, min(350.0, z)]
 
-    def _spawn_single():
-        """生成单架无人机（内部辅助）"""
-        roll = random.random()
-        if roll < ard_prob:
+    members = []
+    origin = None
+    for _ in range(burst_count):
+        if random.random() < ard_prob:
             position = _random_border_position()
             name = _make_drone_name("AntiRad")
             create_anti_radiation_drone(name, position, config, drones)
         else:
             drone_type = random.choice(["attack", "tank"])
-            position = _random_border_position()
+            if origin is None or not grouped:
+                origin = _random_border_position()
+            position = list(origin)
             name = _make_drone_name(drone_type.capitalize())
             if drone_type == "attack":
                 create_attack_drone(name, position, config, drones)
             elif drone_type == "tank":
                 create_tank_drone(name, position, config, drones)
-
-    for _ in range(burst_count):
-        _spawn_single()
+            if grouped:
+                members.append(drones[-1])
+                if len(members) == swarm.size:
+                    break
+    if len(members) >= 2:
+        swarm.form(members, origin, base_position)
 
 # ── S3：补员节流与比例采样（C1 + C3）──
 _DEFENSE_TICK = 0
@@ -1431,12 +1462,14 @@ def _run_round(config, display):
     _ground_z = float((config.get("visual", {}) or {}).get("ground_z") or 0.0)
     min_flight_altitude = _ground_z + float(config.get("simulation", {}).get("min_flight_altitude", 5.0))
     traffic = None
+    swarm = None
     nav_cfg = config.get("path_planning", {})
     if nav_cfg.get("height_aware", True):
         from algorithms.airspace import Airspace
         from algorithms.traffic import Traffic
         space = Airspace.for_fleet(active_grid, _surface, min_flight_altitude, nav_cfg)
         traffic = Traffic(space, frame_time, nav_cfg)
+        swarm = SwarmController(config, space)
     if _ground_z > 0:
         LOGGER.info("[Ground] ground_z=%.2f min_flight_altitude=%.2f", _ground_z, min_flight_altitude)
     # 生成间隔支持从配置读取，便于做小规模仿真
@@ -1555,6 +1588,7 @@ def _run_round(config, display):
                 sim_time=sim_elapsed,
                 plan_speed=plan_speed,
                 traffic=traffic,
+                swarm=swarm,
             ) #进攻方的目标点暂时设定为基地位置
             if traffic is not None:
                 traffic.step(sim_elapsed)
@@ -1598,8 +1632,11 @@ def _run_round(config, display):
                 next_spawn_time = random.uniform(spawn_min, spawn_max)
                 spawn_random_drone(
                     config, drones, base_position,
-                    map_grid=layout_grid,
+                    map_grid=layout_grid, swarm=swarm, sim_time=sim_elapsed,
                 )
+                if swarm is not None and swarm.size > 1:
+                    # Preserve the old mean spawn rate (three aircraft per interval).
+                    next_spawn_time *= max(1., (len(drones)-existing)/3.)
 
             #10. 平衡防守方数量
             balance_defenders(
@@ -1608,6 +1645,9 @@ def _run_round(config, display):
                 map_grid=layout_grid,
             )
 
+            if swarm is not None and swarm.barrier and len(drones) > existing:
+                swarm.deploy([d for d in drones if d.is_alive() and not _is_offensive(d)],
+                             drones[existing:], base_position)
             if traffic is not None and len(drones) > existing:
                 traffic.place_new(drones[:existing], drones[existing:], _is_offensive)
             # Only legacy flight needs the coarse terrain clamp.

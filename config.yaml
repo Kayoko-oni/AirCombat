@@ -50,6 +50,15 @@ simulation:
   offensive_avoid_sample_count: 8 # 越大，检测更严格但开销更高
 
   
+formations:
+  squad_size: 5            # 普通进攻机每队上限，设为 1 关闭编队
+  spacing: 26.0            # V 形队列横向间隔（米）
+  barrier: true            # 空闲防守机环形布防，关闭后使用原巡逻逻辑
+  ring_radius: 170.0       # 固定屏障半径（米）
+  reserve_fraction: 0.65   # 参与布防与近区追逐的总比例
+  fixed_fraction: 0.50     # 总数中固定哨位的比例，计入留守人数
+  dodge: true              # 普通进攻机可使用带冷却的侧闪技能
+
 path_planning:
   # 高度场批量导航。关闭后使用原二维 CBS 与逐机避障，便于复现实验。
   height_aware: true

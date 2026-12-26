@@ -1123,9 +1123,12 @@ class Open3DDisplay:
         for name in self.dynamic_geometries:
             self.scene.remove_geometry(name)
         self.dynamic_geometries.clear()
+        squads = {}
         for drone in drones:
             if drone.destroyed:
                 continue
+            if self.enable_dashed_lines and getattr(drone, "_squad_id", None) is not None:
+                squads.setdefault(drone._squad_id, []).append(drone)
             # 轨迹线（D1：每 geometry_update_every 帧重建一次）
             if self.enable_trails and len(drone.trail) > 1:
                 trail_name = f"trail_{drone.name}"
@@ -1141,12 +1144,26 @@ class Open3DDisplay:
             if self.enable_dashed_lines and drone.drone_type not in self.offensive_types:
                 target = getattr(drone, "_assigned_target", None)
                 if target is not None and hasattr(target, "position") and target.is_alive():
-                    dash = create_dashed_line(drone.position, target.position, color=(.20, .86, 1.0))
+                    echo = getattr(target, "_afterimage", None)
+                    color = (1., .67, .20) if echo is not None else (.20, .86, 1.)
+                    dash = create_dashed_line(drone.position, echo if echo is not None else target.position,
+                                              color=color)
                     if dash is not None:
                         material_assign = self.rendering.MaterialRecord()
                         material_assign.shader = 'unlitLine'
-                        material_assign.base_color = (.20, .86, 1., 1.)
+                        material_assign.base_color = color + (1.,)
                         self._safe_add_dynamic_geometry(f"assign_{drone.name}", dash, material_assign)
+
+        # One thin line per squad, from left wing to tip to right wing.
+        if squads:
+            link = self.rendering.MaterialRecord()
+            link.shader = "unlitLine"
+            link.base_color = (1., .54, .42, 1.)
+            link.line_width = 1.
+            for team, members in squads.items():
+                members.sort(key=lambda d: d._wing)
+                path = create_path_line([d.position for d in members], color=(1., .78, .74))
+                self._safe_add_dynamic_geometry(f"squad_{team}", path, link)
 
         # Reference routes. Local separation can divert the aircraft briefly.
         if self.show_paths:

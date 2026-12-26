@@ -12,6 +12,10 @@ class Sample(NamedTuple):
     velocity: tuple
     route: tuple
     target: str | None
+    squad: int | None
+    wing: int
+    post: tuple | None
+    echo: tuple | None
 
 
 class FlightHistory:
@@ -27,7 +31,9 @@ class FlightHistory:
         samples = tuple(
             Sample(d.name, d.drone_type, tuple(d.position), tuple(d.velocity),
                    tuple(tuple(p) for p in (getattr(d, "_cbs_path", None) or ())),
-                   getattr(getattr(d, "_assigned_target", None), "name", None))
+                   getattr(getattr(d, "_assigned_target", None), "name", None),
+                   getattr(d, "_squad_id", None), getattr(d, "_wing", 0), getattr(d, "_guard_post", None),
+                   getattr(d, "_afterimage", None))
             for d in drones if not d.destroyed
         )
         self.frames.append((samples, health))
@@ -45,6 +51,10 @@ class FlightHistory:
             drone = fleet[s.name]
             drone._cbs_path = s.route
             drone._assigned_target = fleet.get(s.target)
+            drone._squad_id = s.squad
+            drone._wing = s.wing
+            drone._guard_post = s.post
+            drone._afterimage = s.echo
         if trails:
             for k in range(max(0, self.cursor-39), self.cursor+1):
                 for s in self.frames[k][0]:
