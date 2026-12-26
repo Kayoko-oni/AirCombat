@@ -1,6 +1,6 @@
 """Bounded in-memory snapshots for the flight replay. Never retain live drones."""
 from collections import deque
-from math import isfinite
+from math import hypot, isfinite
 from time import monotonic
 from typing import NamedTuple
 
@@ -171,6 +171,21 @@ class FlightHistory:
                     if s.name in fleet:
                         fleet[s.name].trail.append(s.position)
         return list(fleet.values()), health
+
+    def trace(self, name, seconds=5.):
+        """Sample the selected aircraft up to the displayed frame, never beyond it."""
+        if not name or not self.frames:
+            return ()
+        end = self.cursor if self.cursor is not None else len(self.frames)-1
+        stride = max(1, round(self.fps/12))
+        start = max(0, end-round(seconds*self.fps))
+        points = []
+        for index in range(end, start-1, -stride):
+            sample = next((s for s in self.frames[index].samples if s.name == name), None)
+            if sample is None:
+                break
+            points.append(((index-end)/self.fps, sample.position[2], hypot(*sample.velocity)))
+        return tuple(reversed(points))
 
     def live(self):
         self.cursor = None

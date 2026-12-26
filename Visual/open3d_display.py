@@ -12,6 +12,7 @@ from utils.map_grid import MapGrid
 
 from drones.base_drone import BaseDrone
 from Visual.cockpit import Cockpit
+from Visual.observer import Observer
 from Visual.flight_history import FlightHistory
 from Visual.effects import Explosion, ExplosionPool
 from Visual.render_utils import (
@@ -128,6 +129,8 @@ class Open3DDisplay:
         self._history = FlightHistory(30, 0)
         self._replay_fleet = None
         self.navigation_stats = {}
+        self._observer = Observer()
+        self._pick_start = None
         self._ui = Cockpit(self)
         self._cmd_edit = self._ui.editor
 
@@ -197,16 +200,39 @@ class Open3DDisplay:
         if self._ui.hover:
             self._ui.hover = None
             self._ui.render()
-        if event.type in (self.gui.MouseEvent.Type.DRAG, self.gui.MouseEvent.Type.WHEEL):
+        mouse = self.gui.MouseEvent.Type
+        button = self.gui.MouseButton
+        observer = self._observer
+        if event.type == mouse.BUTTON_DOWN:
+            self.window.set_focus_widget(self.scene_widget)
+            self._pick_start = None
+            if event.is_button_down(button.RIGHT):
+                self._reset_camera()
+                return self.gui.SceneWidget.EventCallbackResult.CONSUMED
+            if event.is_button_down(button.LEFT):
+                self._pick_start = self._last_drag = (event.x, event.y)
+        elif event.type == mouse.BUTTON_UP and self._pick_start:
+            start, self._pick_start = self._pick_start, None
+            scale = self._ui.layout.scale if self._ui.layout else 1.
+            if math.dist(start, (event.x, event.y)) < 4*scale:
+                rect = self.scene_widget.frame
+                drones = self._last_drones if self._replay_fleet is None else self._replay_fleet
+                name = observer.pick(drones, self.scene.camera, rect.width, rect.height,
+                                     event.x-rect.x, event.y-rect.y, 10*scale)
+                if name:
+                    self._observe("watch/"+name)
+        elif event.type in (mouse.DRAG, mouse.WHEEL):
+            if observer.name:
+                if event.type == mouse.WHEEL:
+                    observer.zoom(event.wheel_dy)
+                elif self._pick_start:
+                    x, y = self._last_drag
+                    observer.orbit(event.x-x, event.y-y)
+                    self._last_drag = (event.x, event.y)
+                self._follow_view(self._last_drones if self._replay_fleet is None else self._replay_fleet,
+                                  snap=True)
+                return self.gui.SceneWidget.EventCallbackResult.CONSUMED
             self._camera_mode = None
-        if event.type == self.gui.MouseEvent.Type.BUTTON_DOWN:
-            try:
-                self.window.set_focus_widget(self.scene_widget)   # S7b-E：按键优先进窗口
-            except Exception:
-                pass
-        if event.type == self.gui.MouseEvent.Type.BUTTON_DOWN and event.is_button_down(self.gui.MouseButton.RIGHT):
-            self._reset_camera()
-            return self.gui.SceneWidget.EventCallbackResult.CONSUMED
         return self.gui.SceneWidget.EventCallbackResult.IGNORED
 
     def _feedback(self, text):
@@ -259,7 +285,9 @@ class Open3DDisplay:
             return True
         if getattr(event, "is_repeat", False):
             return False
-        if event.key in (keys.P, keys.SPACE):
+        if event.key == keys.F or (event.key == keys.ESCAPE and self._observer.name):
+            self._observe("follow")
+        elif event.key in (keys.P, keys.SPACE):
             if review:
                 self._cmd_queue.append("hold" if self._history.playing else "play")
             elif not self._round_over and not self.requested_map:
@@ -922,6 +950,8 @@ class Open3DDisplay:
         self._visible_radars = set()
         self._radar_cone_names = {}
         self._last_drones = []
+        self._observer = Observer()
+        self._pick_start = None
         self._frame_counter = self._fps_frame_count = 0
         self._fps_accum_time = self._fps_current = self._sim_elapsed = 0.
         if hasattr(self, "_last_fps_tick"):
@@ -972,7 +1002,7 @@ class Open3DDisplay:
         self.map_data_initialized = True
 
     def _on_layout(self, layout_context):
-        if self.is_open and self._ui.resize() and self._camera_mode:
+        if self.is_open and self._ui.resize() and self._camera_mode in ("top", "default"):
             self._reset_camera(overhead=self._camera_mode == "top")
         return self.gui.Widget.EventCallbackResult.HANDLED
 
@@ -1117,7 +1147,36 @@ class Open3DDisplay:
                 self._rebuild_lines(self._last_drones)
         self._feedback(msg)
 
+    def _observe(self, key):
+        """Choose only from the displayed frame, including during replay."""
+        fleet = self._last_drones if self._replay_fleet is None else self._replay_fleet
+        observer = self._observer
+        if key == "overview" or (key == "follow" and observer.name):
+            self._reset_camera()
+            return
+        if key.startswith("watch/"):
+            name = key.split("/", 1)[1]
+            if not any(d.name == name and not d.destroyed for d in fleet):
+                return
+            observer.select(name)
+        else:
+            observer.cycle(fleet, -1 if key == "watch_prev" else 1)
+        if not observer.name:
+            return
+        self._camera_mode = "follow"
+        self._follow_view(fleet, snap=True)
+        self._sample_displayed()
+
+    def _follow_view(self, fleet, *, snap=False):
+        pose = self._observer.pose(fleet, self.map_grid, snap=snap)
+        if pose is not None:
+            self.scene_widget.look_at(*pose)
+        self.scene_widget.force_redraw()
+
     def _reset_camera(self, overhead=False):
+        if self._observer.name is not None:
+            self._observer = Observer()
+            self._sample_displayed()
         self._camera_mode = "top" if overhead else "default"
         # Keep the water plane and long axis of the ruined district in view.
         visual = (self._config or {}).get("visual", {})
@@ -1283,6 +1342,8 @@ class Open3DDisplay:
             del self.drone_geoms[name]
             if self._history.cursor is None:
                 self._drone_yaw.pop(name, None)
+        if self._observer.name:
+            self._follow_view(drones, snap=restore or self._history.cursor is not None)
         if rebuild:
             self._rebuild_lines(drones)
 

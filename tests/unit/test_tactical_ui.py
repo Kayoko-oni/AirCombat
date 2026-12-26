@@ -4,8 +4,13 @@ from types import SimpleNamespace as Obj
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+import numpy as np
+
 from Visual import tactical_ui as ui
 from Visual.cockpit import Cockpit
+from Visual.observer import Observer
+from Visual.flight_history import FlightHistory
+from drones.base_drone import BaseDrone
 
 
 class TacticalUITest(TestCase):
@@ -102,6 +107,60 @@ class TacticalUITest(TestCase):
         self.assertEqual(deck.widgets["top"].update_image.call_count, 2)
         deck.widgets["side"].update_image.assert_called_once()
         deck.widgets["bottom"].update_image.assert_called_once()
+
+    def test_radar_squad_pick_and_replay_profile_end_on_the_selected_frame(self):
+        wing = BaseDrone("wing", "AttackDrone", [120., 100., 40.])
+        tip = BaseDrone("lead", "TankDrone", [135., 100., 50.])
+        wing._squad_id = tip._squad_id = 5
+        wing._wing, tip._wing = -1, 0
+        history = FlightHistory(10, 5)
+        for tick in range(25):
+            tip.position[2] = 50.+tick
+            history.capture([wing, tip], 250.)
+        history.seek(1., False)
+        fleet, hp = history.read(True)
+        trace = history.trace("lead")
+        self.assertEqual(trace[-1], (0., 64., 0.))
+        self.assertLessEqual(max(p[1] for p in trace), 64.)
+        snap = ui.Snapshot.read(fleet, hp, [], {}, 30)
+        panel = ui.sidebar((0, 0, 268, 620), 1., None, snap)
+        self.assertEqual(len(panel.picks), 1)
+        x, y, _ = panel.picks[0]
+        self.assertEqual(panel.hit(x, y), "watch/lead")
+        snap = ui.Snapshot.read(fleet, hp, [], {}, 30, "lead", trace, True)
+        self.assertEqual(snap.watch.position[2], 64.)
+        for h in (225, 478, 820):
+            panel = ui.sidebar((0, 0, 268, h), 1., None, snap)
+            self.assertTrue({"watch_prev", "watch_next", "overview"} <= panel.buttons.keys())
+            if h == 478:
+                self.assertIn("chart", panel.buttons)
+                self.assertFalse(panel.picks)
+
+    def test_observer_zoom_selection_and_roof_clearance(self):
+        from utils.map_grid import MapGrid
+        grid = MapGrid([], bounds=(-200, -200, 200, 200))
+        unit = BaseDrone("A", "AttackDrone", [0., 0., 60.])
+        view = Observer(azimuth=0.)
+        view.cycle([unit])
+        orig = tuple(unit.position)
+        _, eye, _ = view.pose([unit], grid)
+        grid.obstacle_height[grid.world_to_grid(30, 0)] = 110.
+        center, lifted, _ = view.pose([unit], grid)
+        self.assertGreater(lifted[2], eye[2])
+        self.assertEqual(tuple(unit.position), orig)
+        view.zoom(1.)
+        self.assertLess(view.distance, 150.)
+        view.orbit(0, 1e5)
+        self.assertLess(view.pitch, np.pi/2)
+        self.assertIsNone(view.pose([], grid))
+        self.assertEqual(view.name, unit.name)
+        model = np.eye(4)
+        model[:3, 3] = -center
+        camera = Obj(get_projection_matrix=lambda: np.eye(4), get_view_matrix=lambda: model)
+        self.assertEqual(view.pick([unit], camera, 640, 400, 320, 200, 9), "A")
+        self.assertIsNone(view.pick([unit], camera, 640, 400, 101, 225, 9))
+        unit.destroyed = True
+        self.assertIsNone(view.pick([unit], camera, 640, 400, 320, 200, 9))
 
     def test_english_fallback(self):
         with patch.object(ui, "CHINESE", False):

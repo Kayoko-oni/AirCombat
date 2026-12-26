@@ -78,6 +78,37 @@ def layout(width, height, dpi, sidebar=True, console=False, review=False):
 
 
 @dataclass(frozen=True)
+class FlightInfo:
+    name: str
+    kind: str = ""
+    position: tuple = ()
+    speed: float = 0.
+    distance: float = 0.
+    battery: float = 0.
+    task: str = ""
+
+    @classmethod
+    def read(cls, name, fleet, base):
+        d = next((d for d in fleet if d.name == name), None)
+        if d is None:
+            return cls(name)
+        target = getattr(d, "_assigned_target", None)
+        squad = getattr(d, "_squad_id", None)
+        if squad is not None:
+            task = tr(f"编队 {squad}", f"Squad {squad}")
+        elif target is not None:
+            task = tr("跟踪 ", "Tracking ")+target.name
+        elif getattr(d, "_guard_post", None) is not None:
+            task = tr("守位", "On station")
+        else:
+            task = tr("单机飞行", "Solo")
+        if getattr(d, "_afterimage", None) is not None:
+            task = tr("侧闪", "Dodge")
+        return cls(name, d.drone_type, tuple(d.position), hypot(*d.velocity),
+                   hypot(*(x-y for x, y in zip(d.position, base))), d.battery, task)
+
+
+@dataclass(frozen=True)
 class Snapshot:
     counts: tuple = (0,) * 5
     hp: float = 1.0
@@ -93,9 +124,13 @@ class Snapshot:
     formations: bool = False
     ring: float = 0.
     flashes: int = 0
+    picks: tuple = ()
+    watch: FlightInfo | None = None
+    trace: tuple = ()
+    chart: bool = False
 
     @classmethod
-    def read(cls, drones, base_health, radars, config, fps):
+    def read(cls, drones, base_health, radars, config, fps, focus=None, trace=(), chart=False):
         alive = [d for d in drones if not d.destroyed]
         counts = Counter(d.drone_type for d in alive)
         base = config.get("base", {})
@@ -111,24 +146,32 @@ class Snapshot:
         reach = 50*ceil((extent+10)/50)
         groups, posts, contacts, squads = {}, [], [], []
         flashes = 0
+        picks, leaders = [], {}
         for d in alive:
             team = getattr(d, "_squad_id", None)
             post = getattr(d, "_guard_post", None)
             active = getattr(d, "_afterimage", None) is not None
             flashes += active
             dot = (round(d.position[0]), round(d.position[1]), d.drone_type, active)
+            name = getattr(d, "name", "")
             if team is None:
                 contacts.append(dot)
+                picks.append((*dot[:2], name))
             else:
                 groups.setdefault(team, []).append(dot)
+                rank = abs(getattr(d, "_wing", 0))
+                if team not in leaders or rank < leaders[team][0]:
+                    leaders[team] = (rank, name)
             if post is not None:
                 posts.append(tuple(post[:2]))
-        for group in groups.values():
+        for team, group in groups.items():
             if len(group) < 2:
                 contacts.extend(group)
+                picks.append((*group[0][:2], leaders[team][1]))
                 continue
             xs, ys, _, active = zip(*group)
             squads.append((sum(xs)/len(xs), sum(ys)/len(ys), any(active)))
+            picks.append((*squads[-1][:2], leaders[team][1]))
         options = config.get("formations", {})
         sites = tuple(tuple(r.position[:2]) for r in radars if r.is_alive())
         return cls(
@@ -153,6 +196,9 @@ class Snapshot:
             and (options.get("squad_size", 1) > 1 or options.get("barrier", False)),
             float(options.get("ring_radius", config.get("defense", {}).get("patrol_radius", 120.))),
             flashes,
+            tuple(picks),
+            FlightInfo.read(focus, alive, pos) if focus else None,
+            trace, chart,
         )
 
 
@@ -173,6 +219,9 @@ GLYPHS = {
     "coast": [[(2, y), (7, y - 2), (12, y), (17, y - 2), (22, y)] for y in (8, 14, 20)],
     "pause": [[(9, 5), (9, 19)], [(15, 5), (15, 19)]],
     "resume": [[(7, 4), (19, 12), (7, 20), (7, 4)]],
+    "follow": [[(12, 1), (12, 6)], [(12, 18), (12, 23)], [(1, 12), (6, 12)], [(18, 12), (23, 12)]],
+    "watch_prev": [[(15, 4), (7, 12), (15, 20)]],
+    "watch_next": [[(9, 4), (17, 12), (9, 20)]],
     "review": [[(2, 4), (2, 10), (8, 10)], [(11, 7), (11, 13), (16, 15)]],
     "previous": [[(6, 5), (6, 19)], [(18, 5), (8, 12), (18, 19), (18, 5)]],
     "next": [[(18, 5), (18, 19)], [(6, 5), (16, 12), (6, 19), (6, 5)]],
@@ -217,6 +266,9 @@ def _icon(key, size, color):
         d.line([(4 * x, 4 * y) for x, y in path], color, 12 if key in ("pause", "hold") else 8, joint="curve")
     if key in ("restart", "review"):
         d.arc((12, 12, 84, 84), 206, 524, fill=color, width=9)
+    if key == "follow":
+        d.ellipse((13, 13, 83, 83), outline=color, width=8)
+        d.ellipse((41, 41, 55, 55), fill=color)
     if key in ("reset", "radar"):
         for r in (17,) if key == "reset" else (20, 40):
             d.ellipse((48 - r, 48 - r, 48 + r, 48 + r), outline=color, width=7)
@@ -255,6 +307,7 @@ class Strip:
         self.image = Image.new("RGB", rect[2:], background)
         self.draw = ImageDraw.Draw(self.image)
         self.buttons = {}
+        self.picks = ()
         self.hover = hover
 
     def px(self, n):
@@ -302,6 +355,10 @@ class Strip:
             )
 
     def hit(self, x, y):
+        if self.picks:
+            delta, name = min(((u-x)**2+(v-y)**2, name) for u, v, name in self.picks)
+            if name and delta <= self.px(11)**2:
+                return "watch/"+name
         return next(
             (k for k, (left, t, r, b) in self.buttons.items() if left <= x < r and t <= y < b), None
         )
@@ -424,7 +481,7 @@ def controls(rect, scale, hover, toggles, console, feedback, timeline=None, can_
     s = Strip(rect, scale, hover)
     w = s.w
     s.box(0, 0, w, 1, RULE)
-    full = w >= 900
+    full = w >= 960
     y = s.h - 30
     x = 18
     for key, zh, en in (
@@ -432,17 +489,17 @@ def controls(rect, scale, hover, toggles, console, feedback, timeline=None, can_
         ("trails", "飞行轨迹", "Trails"),
         ("dashed", "目标连线", "Links"),
     ):
-        width = 111 if full else 78
+        width = 111 if full else 62 if w < 652 else 78
         label = tr(zh if full else zh[2:], en)
         s.button(key, x, y, width, label, active=toggles[key])
         x += width + 8
     s.box(x + 7, y - 13, 1, 26, RULE)
     x += 24
-    for key, zh, en in (("top", "俯视", "Top"), ("reset", "复位", "Reset")):
-        s.button(key, x, y, 84 if full else 42, tr(zh, en) if full else "")
+    for key, zh, en in (("top", "俯视", "Top"), ("follow", "跟拍", "Follow"), ("reset", "复位", "Reset")):
+        s.button(key, x, y, 84 if full else 42, tr(zh, en) if full else "", active=toggles.get(key, False))
         x += 92 if full else 50
     s.button("panel", w - 61, y, 43, "", active=toggles["panel"])
-    small = w < 690
+    small = w < 735
     end = w - (112 if small else 169)
     s.button("console", end, y, 43 if small else 100, "" if small else tr("控制台", "Console"), active=console)
     size = 112 if full else 78
@@ -454,7 +511,7 @@ def controls(rect, scale, hover, toggles, console, feedback, timeline=None, can_
     s.button("review", end, y, size, label, active=timeline is not None, enabled=can_review)
     if end-x > 184:
         tip = tr("← → 逐帧    空格 播放", "Arrows Step    Space Play") if timeline else tr(
-            "R 复位    P 暂停    B 回放", "R Reset    P Pause    B Replay")
+            "F 跟拍    P 暂停    B 回放", "F Follow    P Pause    B Replay")
         s.text((x+end)/2, y-1, tip, 12, DIM, REGULAR, "m", limit=end-x-8)
     if timeline is not None and not console and s.h >= 120:
         _timeline(s, timeline)
@@ -555,12 +612,71 @@ def plot(s, data, y, h):
         arrow(*point(x, z), active, True)
     d = 5*mark
     draw.polygon([(c, c-d), (c-d, c), (c, c+d), (c+d, c)], fill=TEXT, outline=bg, width=k)
-    s.image.paste(scope.reduce(k),
-                  (s.px(s.w/2)-size//2, s.px(y+h/2)-size//2))
+    if data.watch and data.watch.position:
+        circle(*point(*data.watch.position[:2]), 8*mark, outline=TEXT, width=round(1.5*unit))
+    left, top = s.px(s.w/2)-size//2, s.px(y+h/2)-size//2
+    s.image.paste(scope.reduce(k), (left, top))
+    s.picks = tuple((left+u/k, top+v/k, name) for u, v, name in
+                    ((*point(x, z), name) for x, z, name in data.picks))
+    if not data.watch and data.picks and h >= 115:
+        s.text(26, y+h-14, tr("点击跟拍", "Pick unit"), 11, DIM)
     s.text(26, y+14, "N", 12, SOFT, NUMBERS)
     s.text(s.w-24, y+h-13, f"{data.reach} m", 11, DIM, NUMBERS, "r")
     if data.flashes:
         s.text(s.w-24, y+14, f"{tr('侧闪', 'Dodge')} {data.flashes}", 11, AMBER, BOLD, "r")
+
+
+def _profile(s, y, h, trace):
+    """Height and speed in the last five seconds on separate vertical scales."""
+    left, right = 26, s.w-26
+    s.box(16, y, s.w-32, h, "#0D1925", 7)
+    s.text(left, y+16, tr("飞行记录", "Flight data"), 12, SOFT, BOLD)
+    s.text(right, y+16, tr("近 5 秒", "Last 5 s"), 11, DIM, REGULAR, "r")
+    row = (h-30)/2
+    for index, label, color in ((1, tr("高度", "Altitude"), ACCENT), (2, tr("速度", "Speed"), BLUE)):
+        top = y+30+(index-1)*row
+        vals = [point[index] for point in trace]
+        lo, hi = min(vals), max(vals)
+        span = max(hi-lo, 4. if index == 1 else 1.)
+        mid = (hi+lo)/2
+        s.text(left, top+8, label, 11, color)
+        fmt = ".0f" if index == 1 else ".1f"
+        unit = "m" if index == 1 else "m/s"
+        s.text(right, top+9, f"{lo:{fmt}} – {hi:{fmt}} {unit}", 11, SOFT, NUMBERS, "r")
+        for j in range(6):
+            s.box(left+(right-left)*j/5, top+19, .5, row-26, RULE)
+        points = [(s.px(right+t/5*(right-left)),
+                   s.px(top+18+(row-26)*(.5-(value-mid)/span))) for (t, *_), value in zip(trace, vals)]
+        s.draw.line(points, color, max(1, s.px(1.5)), joint="curve")
+        r = max(2, s.px(2))
+        x, v = points[-1]
+        s.draw.ellipse((x-r, v-r, x+r, v+r), fill=color)
+
+
+def _inspector(s, y, data, bottom):
+    watch = data.watch
+    w = s.w
+    s.button("watch_prev", 18, y+20, 36, "")
+    s.button("watch_next", w-54, y+20, 36, "")
+    # Keep the numeric identifier visible on narrow displays.
+    title = watch.name if w > 230 or len(watch.name) <= 8 else "…"+watch.name[-7:]
+    s.text(w/2, y+21, title, 16 if w >= 230 else 14, TEXT, NUMBERS, "m", w-112)
+    if not watch.position:
+        s.text(w/2, y+69, tr("该帧无此机", "Not in this frame"), 14, AMBER, BOLD, "m")
+        return
+    _, zh, en, color = next((t for t in TYPES if t[0] == watch.kind), ("", "无人机", "Drone", TEXT))
+    s.text(19, y+56, tr(zh, en if w >= 238 else en[:3].upper()), 13, color, BOLD, limit=78)
+    s.text(w-18, y+56, watch.task, 12, SOFT, REGULAR, "r", w-100 if w >= 238 else w-85)
+    for x, label, value in ((18, tr("高度", "Altitude"), f"{watch.position[2]:.0f} m"),
+                            (w/2+7, tr("速度", "Speed"), f"{watch.speed:.1f} m/s")):
+        s.text(x, y+83, label, 12, DIM)
+        s.text(x, y+105, value, 19 if w >= 230 else 15, TEXT, NUMBERS)
+    for caption, value in ((tr("距基地", "To base"), f"{watch.distance:.0f} m"),
+                           (tr("剩余电量", "Battery"), f"{watch.battery:.0f}")):
+        y += 25
+        if bottom-y > 120:
+            s.text(18, y+111, caption, 13, SOFT)
+            s.text(w-18, y+112, value, 16, TEXT, NUMBERS, "r")
 
 
 def sidebar(rect, scale, hover, data):
@@ -569,6 +685,34 @@ def sidebar(rect, scale, hover, data):
     margin = 18
     s.box(0, 0, 1, h, RULE)
     s.icon("radar", margin + 9, 25, ACCENT, 20)
+    if data.watch:
+        s.text(margin+26, 24, tr("跟拍", "Follow"), 16, TEXT, BOLD)
+        s.button("overview", w-79, 25, 61, tr("退出", "Exit"))
+        room = h-95 if h >= 450 or 282 <= h < 360 else h
+        chart = len(data.trace) >= 2
+        both = chart and room >= 585
+        slot = min(w-26, room-(380 if both else 232)) if room >= 355 and w >= 230 else 0
+        y = 54
+        if slot:
+            if chart and not both:
+                title = tr("雷达", "Map") if data.chart else tr("曲线", "Chart")
+                s.button("chart", w-145, 25, 59, title, active=data.chart)
+            if both or not (chart and data.chart):
+                plot(s, data, 48, slot)
+                y += slot
+            else:
+                _profile(s, 48, slot, data.trace)
+                y += slot
+        _inspector(s, y, data, room)
+        y += 182
+        if both:
+            height = min(215, room-y-14)
+            _profile(s, y, height, data.trace)
+            y += height+14
+        if room == h:
+            return s
+        _base_status(s, data, min(room, y+5))
+        return s
     s.text(margin + 26, 24, tr("空域态势", "Airspace"), 16, TEXT, BOLD)
     s.text(w - margin, 25, f"{data.fps} FPS", 13, DIM, NUMBERS, "r")
     # Keep the force counts and infrastructure visible on short displays.
@@ -613,6 +757,12 @@ def sidebar(rect, scale, hover, data):
             s.text(w - margin, mid + 1, number, 17, TEXT, NUMBERS, "r")
             y += step
     y = min(h - 95, y + 15) if h > 680 else h - 95
+    _base_status(s, data, y)
+    return s
+
+
+def _base_status(s, data, y):
+    w, h, margin = s.w, s.h, 18
     s.box(margin, y, w - 2 * margin, 1, RULE)
     hp = data.hp
     ink = ACCENT if hp > 0.6 else AMBER if hp > 0.3 else RED
@@ -630,4 +780,3 @@ def sidebar(rect, scale, hover, data):
         s.icon("paths", margin + 8, y + 103, AMBER, 17)
         s.text(margin + 25, y + 103, tr("参考航线", "Routes"), 14, SOFT)
         s.text(w - margin, y + 104, data.plans, 16, AMBER, NUMBERS, "r")
-    return s

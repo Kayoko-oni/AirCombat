@@ -9,6 +9,7 @@ class Cockpit:
     def __init__(self, view):
         self.view = view
         self.show_panel = True
+        self.chart = True
         self.console = False
         self.feedback = ""
         self.hover = self.pressed = None
@@ -95,6 +96,7 @@ class Cockpit:
             trails=v.enable_trails,
             dashed=v.enable_dashed_lines,
             panel=self.show_panel,
+            follow=isinstance(getattr(getattr(v, "_observer", None), "name", None), str),
         )
         timeline = history.timeline() if replay else None
         self.paint("bottom", ui.controls, toggles, self.console, self.feedback if self.console else "",
@@ -109,7 +111,10 @@ class Cockpit:
         if self.show_panel:
             frame = v._history.frame
             radars = frame.radars if frame is not None else v._pending_radars
-            self.snapshot = ui.Snapshot.read(drones, hp, radars, v._config or {}, v._fps_current)
+            name = v._observer.name
+            trace = v._history.trace(name) if name else ()
+            self.snapshot = ui.Snapshot.read(drones, hp, radars, v._config or {}, v._fps_current,
+                                             name, trace, self.chart)
         self.render()
 
     def mouse(self, name, event):
@@ -144,6 +149,11 @@ class Cockpit:
             v._request_map(key)
         elif key == "restart":
             v._request_map(v.current_map, restart=True)
+        elif key == "chart":
+            self.chart = not self.chart
+            v._sample_displayed()
+        elif key.startswith("watch/") or key in ("follow", "watch_prev", "watch_next", "overview"):
+            v._observe(key)
         elif key == "top":
             v._reset_camera(overhead=True)
         elif key in ("panel", "console"):
