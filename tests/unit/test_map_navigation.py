@@ -130,6 +130,29 @@ class MapNavigationTest(unittest.TestCase):
             self.assertEqual(bool(cfg["visual"].get("water")), name == "coast")
         self.assertEqual(os.environ["AIRCOMBAT_SCENE"], "coast")
 
+    def test_evaluation_settings_are_local_to_one_session(self):
+        config = {"simulation": {"duration": 300}, "base": {"position": [1., 2., 3.]}}
+        display_type = main.Open3DDisplay
+        with patch.object(main, "_run_round", return_value=({"frames": 90}, None)) as run:
+            result = main.run_simulation(config, headless=True, seed=3, seconds=3)
+        settings, display = run.call_args.args
+        self.assertIsNone(display)
+        self.assertEqual(result["frames"], 90)
+        self.assertEqual(settings["simulation"], {"duration": 3, "headless": True})
+        settings["base"]["position"][2] = 99.
+        self.assertEqual(config["base"]["position"][2], 3.)
+        self.assertEqual(config["simulation"], {"duration": 300})
+        self.assertIs(main.Open3DDisplay, display_type)
+
+    def test_cli_rejects_invalid_evaluations_before_starting(self):
+        with patch.object(main, "run_simulation") as run, patch("sys.stderr"):
+            for argv in (["--headless", "--seconds", "nan"], ["--seconds", "0"],
+                         ["--seed", "-1"], ["--report", "round.json"]):
+                with self.subTest(argv=argv), self.assertRaises(SystemExit) as exc:
+                    main.cli(argv)
+                self.assertEqual(exc.exception.code, 2)
+            run.assert_not_called()
+
     def test_switch_keeps_window_and_returns_last_result(self):
         display = Mock()
         background = object()

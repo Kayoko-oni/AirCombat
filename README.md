@@ -4,12 +4,14 @@
 
 ## 启动
 
-在项目根目录运行以下命令。
+Windows 已安装依赖时可双击 `Start-AirCombat.cmd`。启动器优先使用项目的 `.venv`，否则使用系统 Python。首次安装请在项目根目录运行以下命令。
 
 ```bash
 python -m pip install -r requirements.txt
 python main.py
 ```
+
+可用 `python main.py --scene coast --seed 17` 从海岸开始。`--scene` 也支持 `city` 和 `ruined`。启动器支持相同参数。
 
 默认进入城市。顶部可切换城市、废墟、海岸或重开当前地图。换图会开始新一局，保留暂停状态和图层开关。
 
@@ -37,7 +39,10 @@ python main.py
 
 三维导航下可调整 `formations`。默认留守比例 `reserve_fraction` 为 65%，其中固定哨位 `fixed_fraction` 占防守总数的 50%。设 `squad_size: 1` 关闭编队，`barrier: false` 恢复巡逻，`dodge: false` 关闭侧闪。压测加 `--formations` 可启用编队与布防。
 
+无窗口运行会完整模拟出生、碰撞与基地受损。报告包含存活峰值、导航统计和每帧计算耗时，不含地图加载和渲染。固定种子仅控制随机数，限时规划仍可能因机器负载产生差异。
+
 ```bash
+python main.py --headless --seconds 45 --seed 17 --report tests/reports/round.json
 python -m unittest discover -s tests/unit -q
 python tools/bench_navigation.py --scene city --count 100 --frames 300 --mesh-check
 ```

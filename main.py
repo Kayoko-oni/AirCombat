@@ -1349,10 +1349,21 @@ def _poll_map_change(display):
         return None
 
 
-def run_simulation(config: dict):
-    """Run successive GUI rounds in one Open3D window. Headless runs return once."""
+def run_simulation(config: dict, *, headless=False, seed=None, seconds=None):
+    """Run one evaluation or successive GUI rounds without changing the input config."""
+    from copy import deepcopy
+
     display = None
+    config = deepcopy(config)
     while True:
+        if seed is not None:
+            import numpy as np
+            random.seed(seed)
+            np.random.seed(seed)
+        if headless:
+            config["simulation"]["headless"] = True
+        if seconds is not None:
+            config["simulation"]["duration"] = seconds
         result, switch = _run_round(config, display)
         if switch is None:
             return result
@@ -1397,7 +1408,7 @@ def _run_round(config, display):
     # 雷达传感器已移除，仿真不再执行探测扫描
     _vis_cfg = config.get("visual", {}) or {}
     enable_trails = bool(_vis_cfg.get("enable_trails", sim_cfg.get("enable_trails", False)))
-    if display is None and Open3DDisplay is not None:
+    if display is None and Open3DDisplay is not None and not sim_cfg.get("headless"):
         try:
             _dashed = bool((config.get("visual", {}) or {}).get("enable_dashed_lines", True))
             display = Open3DDisplay(map_size=(config["map"]["width"], config["map"]["height"]),
@@ -1412,29 +1423,16 @@ def _run_round(config, display):
                 display.close_window()
             display = None
 
-    # S6.9a：headless 也建同一份 MapGrid，保证与 GUI 用同一套几何
-    headless_grid = None
-    if display is None:
-        try:
-            from utils.background_loader import load_background   # S8-0：与 GUI 同一后端
-            _bg = load_background(config)
-            headless_grid = _bg.grid
-            LOGGER.info("Headless map grid (%s): %s", _bg.kind, _bg.grid.obstacle_grid.shape)
-        except Exception as exc:
-            LOGGER.warning("Headless map grid failed: %s", exc)
-    if display is None and headless_grid is None:
-        raise RuntimeError(
-            "headless map grid unavailable; check visual.background_asset / default OBJ")
-    active_grid = display.map_grid if (display is not None and getattr(display, "map_grid", None) is not None) else headless_grid
-    # S8b-4k-1/S8b-6a：取背景对象（地面高度 / 地形 surface）
-    _bg_obj = getattr(display, "background", None) if display is not None else None
-    if _bg_obj is None:
-        try:
-            from utils.background_loader import load_background as _lb
-            _bg_obj = _lb(config)
-        except Exception:
-            _bg_obj = None
-    _surface = getattr(_bg_obj, "surface", None) if _bg_obj is not None else None
+    # Load each map once. Geometry, layout and elevation must use the same asset.
+    _bg_obj = getattr(display, "background", None)
+    active_grid = getattr(display, "map_grid", None)
+    if active_grid is None:
+        from utils.background_loader import load_background
+        _bg_obj = load_background(config)
+        active_grid = _bg_obj.grid
+        if active_grid is None:
+            raise RuntimeError("Map grid unavailable, check visual.background_asset")
+    _surface = getattr(_bg_obj, "surface", None)
     # 旧二维模式在地形场景停用。高度场模式始终使用 active_grid 和地表。
     layout_grid = getattr(_bg_obj, "layout_grid", None) or active_grid
     _move_grid = None if _surface is not None else layout_grid
@@ -1500,17 +1498,7 @@ def _run_round(config, display):
         # Paused map switches still need one draw to show the new base and terrain.
         display.update(drones, [], base_manager.get_health(), base_position)
 
-    #将帧率fps的值设置为配置中simulation-fps的值
-    #frame_time 为一帧所持续的时间
-    #start_time 仿真开始的时间, 设置为从time.time()中获取的系统绝对时间
-    #duration 仿真的持续时间, 从配置中的simulation-duration中获取
-    #下一次无人机生成的时间, 在 1~3 之间生成一个随机数 (这里之后肯定是要改掉的)
-    #进攻无人机生成时间的计时器初始化为0, 其值随着时间的进行同步增加, 当其大于next_spawn_time时生成新无人机(之后肯定要改掉的)
-
-
-    # 帧率控制基准：按「补足到目标帧周期」推进，而不是每帧固定追加 frame_time。
-    # 原实现每帧耗时 = 计算耗时 + frame_time，实际帧率被压成 1/(计算+33ms)；
-    # 改为补足式后，计算快时仍锁定 fps 上限，计算慢时不再额外叠加等待。
+    frame_costs = [] if sim_cfg.get("headless") and total_frames else None
     frame_start = time.perf_counter()
     try:
         while (total_frames is None or frame_idx < total_frames) and not base_manager.is_destroyed():
@@ -1663,11 +1651,12 @@ def _run_round(config, display):
                         except Exception:
                             pass
 
-            detections = []
+            if frame_costs is not None:
+                frame_costs.append(1000 * (time.perf_counter() - frame_start))
             if display is not None:
                 try:
                     display.navigation_stats = traffic.stats() if traffic is not None else {}
-                    display.update(drones, detections, base_manager.get_health(), base_position)
+                    display.update(drones, [], base_manager.get_health(), base_position)
                     if not display.is_open:
                         LOGGER.info("Visualization window closed, ending simulation.")
                         break
@@ -1723,7 +1712,16 @@ def _run_round(config, display):
             if os.name != "nt":
                 os._exit(0)   # Linux: avoid Filament teardown (D-021/S7e)
 
+    metrics = {}
+    if frame_costs:
+        import numpy as np
+        metrics["frame_ms"] = {f"p{q}": round(float(v), 4) for q, v in
+                               zip((50, 95, 99), np.percentile(frame_costs, (50, 95, 99)))}
     return {
+        **metrics,
+        "scene": (config.get("scene") or {}).get("name", "city"),
+        "navigation": traffic.stats() if traffic is not None else {},
+        "peak_alive": _DRONE_COUNT_PEAK["max_alive_total"],
         "base_health": float(base_manager.health),
         "base_destroyed": bool(base_manager.is_destroyed()),
         "base_hits": int(getattr(base_manager, "hit_count", 0)),
@@ -1737,17 +1735,41 @@ def _run_round(config, display):
     }, switch
 
 
-if __name__ == "__main__":
-    #此处为程序的入口
-    #如果此文件被直接运行, 则可以成功进入程序入口
-    #创建一个表示文件路径的对象, 指向当前目录下的config.yaml文件
-    #打开config.yaml文件, 返回一个python字典, 包含地图尺寸, 雷达参数, 无人机熟悉, 仿真时长, 仿真帧率等信息
-    #在之前创建过的LOGGER中输出一条info等级的日志: 仿真开始
-    #运行仿真
-    #输出一条info等级的日志: 仿真结束
-  
-    config_path = Path(__file__).resolve().parent / "config.yaml"
-    config = load_config(config_path)
+def cli(argv=None):
+    """Start a visual session or measure one complete, unpaced simulation."""
+    import argparse
+    import json
+
+    parser = argparse.ArgumentParser(description="AirCombat 三维集群仿真")
+    parser.add_argument("--scene", choices=("city", "ruined", "coast"), help="启动地图")
+    parser.add_argument("--seed", type=int, help="随机种子，每次重开时重新应用")
+    parser.add_argument("--seconds", type=float, help="每局仿真秒数，默认读取配置")
+    parser.add_argument("--headless", action="store_true", help="无窗口运行一局，不限制播放速度")
+    parser.add_argument("--report", type=Path, help="保存本局 JSON 报告，配合 --headless 使用")
+    args = parser.parse_args(argv)
+    if args.seed is not None and not 0 <= args.seed < 2**32:
+        parser.error("--seed 须为 0 至 4294967295 之间的整数")
+    if args.report and not args.headless:
+        parser.error("--report 需要 --headless")
+    if OPEN3D_IMPORT_ERROR is not None and not args.headless:
+        parser.error(f"无法加载图形界面，请按 README 安装依赖。{OPEN3D_IMPORT_ERROR}")
+    config = load_config(Path(__file__).resolve().with_name("config.yaml"), scene=args.scene)
+    if args.seconds is not None:
+        frames = args.seconds * config["simulation"]["fps"]
+        if not math.isfinite(frames) or round(frames) < 1:
+            parser.error("--seconds 须为正数且至少可运行一帧")
     LOGGER.info("Starting AirCombat simulation")
-    run_simulation(config)
+    result = run_simulation(config, headless=args.headless, seed=args.seed, seconds=args.seconds)
+    if args.headless:
+        report = json.dumps({**result, "seed": args.seed}, ensure_ascii=False, indent=2)
+        if args.report:
+            args.report.parent.mkdir(parents=True, exist_ok=True)
+            args.report.write_text(report + "\n", encoding="utf-8")
+            LOGGER.info("Report saved to %s", args.report.resolve())
+        else:
+            print(report)
     LOGGER.info("Simulation ended")
+
+
+if __name__ == "__main__":
+    cli()

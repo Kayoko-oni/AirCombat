@@ -15,10 +15,8 @@ legacy_score（旧公式，仅对照）：
 from __future__ import annotations
 
 import argparse
-import copy
 import hashlib
 import json
-import random
 import statistics
 import sys
 import time
@@ -27,10 +25,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
-import numpy as np
-import yaml  # noqa: E402
-
-
+import yaml
 
 
 def parse_seeds(text: str) -> list[int]:
@@ -106,7 +101,6 @@ def main_eval(args: argparse.Namespace) -> dict:
     if display_only:
         print("[eval] display-only scene: scores are not comparable to baseline")
     base_cfg["simulation"]["duration"] = float(args.seconds)
-    main.Open3DDisplay = None          # 强制 headless，避免任何窗口
 
     records = []
     per_seed = []
@@ -116,11 +110,8 @@ def main_eval(args: argparse.Namespace) -> dict:
         legacy_scores = []
         for rep in range(args.repeats):
             rng_seed = seed + rep * 100000
-            random.seed(rng_seed)
-            np.random.seed(rng_seed)
-            cfg = copy.deepcopy(base_cfg)
             t0 = time.perf_counter()
-            m = main.run_simulation(cfg)
+            m = main.run_simulation(base_cfg, headless=True, seed=rng_seed)
             wall = time.perf_counter() - t0
             score = compute_score(m)
             legacy = score_of(m)
@@ -129,10 +120,7 @@ def main_eval(args: argparse.Namespace) -> dict:
             records.append({"seed": seed, "rep": rep, "rng_seed": rng_seed,
                             "score": score, "legacy_score": legacy,
                             "wall_seconds": round(wall, 3),
-                            **{k: m[k] for k in ("base_health", "base_destroyed", "base_hits",
-                                                 "frames", "sim_seconds", "attackers_killed",
-                                                 "defenders_killed")},
-                            "radars": m["radars"]})
+                            **m})
         per_seed.append({"seed": seed, "scores": scores,
                          "mean": statistics.fmean(scores),
                          "std": statistics.pstdev(scores) if len(scores) > 1 else 0.0,

@@ -38,6 +38,7 @@ pip-delete-this-directory.txt
 
 # Unit test / coverage reports
 /tests/reports/eval_report_*.json
+/tests/reports/round*.json
 htmlcov/
 .tox/
 .nox/
