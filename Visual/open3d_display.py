@@ -1,5 +1,5 @@
 from typing import List
-import copy
+import math
 import ctypes
 import logging
 import numpy as np
@@ -13,11 +13,12 @@ from utils.map_grid import MapGrid
 from drones.base_drone import BaseDrone
 from Visual.cockpit import Cockpit
 from Visual.flight_history import FlightHistory
+from Visual.effects import Explosion, ExplosionPool
 from Visual.render_utils import (
-    create_path_line,
+    batch_paths,
     create_drone_model_mesh,
     create_guts_base_mesh,
-    create_dashed_line,
+    batch_dashes,
     load_explosion_frames,
 )
 
@@ -105,12 +106,13 @@ class Open3DDisplay:
         self.window.add_child(self.scene_widget)
         self._apply_map_lighting()
 
-        self.drone_geoms = {}          # 存活无人机几何体名称 -> True
+        self.drone_geoms = {}          # Last uploaded pose per aircraft
+        self._drone_templates = {}
         self._drone_yaw = {}           # 无人机几何体当前朝向（弧度）
-        self._last_turn_tick = None    # 朝向平滑用的上一帧时间
         self._base_indicator_info = None  # 基地指示箭头的基准位置/浮动参数
         self._radar_indicator_info = {}   # 雷达绿色箭头的基准位置/浮动参数
-        self.active_effects = {}       # 特效信息: key -> dict
+        self.active_effects = {}
+        self._effect_pool = None
         self._effect_handled = set()   # 已经创建过特效的无人机名称（避免重复创建）
         self._explosion_frames_loaded = False
         self._explosion_frames = None
@@ -265,6 +267,7 @@ class Open3DDisplay:
         return True
 
     def open_window(self):
+        self._prepare_render_assets()
         try:   # S8b-4j：只环绕、不滚转（保持上方向）
             self.scene_widget.set_view_controls(
                 self.gui.SceneWidget.Controls.ROTATE_CAMERA_SPHERE)
@@ -541,7 +544,7 @@ class Open3DDisplay:
                 target_span=float(_vis.get("explosion_span", 12.0) or 12.0),
                 max_triangles=int(_vis.get("explosion_max_triangles", 2500) or 2500),
             )
-            LOGGER.warning("explosion frames loaded: %d from %s (texture=%s)",
+            LOGGER.info("explosion frames loaded: %d from %s (texture=%s)",
                            len(self._explosion_frames or []), asset,
                            self._explosion_texture is not None)
         except Exception:
@@ -550,35 +553,41 @@ class Open3DDisplay:
             self._explosion_texture = None
         return self._explosion_frames
 
-    def _remove_effect_geometry(self, effect_key, info):
-        names = info.get("keys") or [effect_key]
-        for gname in names:
-            try:
-                self.scene_widget.scene.remove_geometry(gname)
-            except Exception:
-                pass
-        self.active_effects.pop(effect_key, None)
-
-    def _set_frame_explosion(self, effect_key, info, elapsed):
-        """按固定层级间隔缩放 timeframe explosion 的静态层。"""
-        interval = float(info.get("interval", 0.25))
-        start = info["start_pos"]
-        for fi, gname in enumerate(info.get("keys", [])):
-            t = elapsed - fi * interval
-            if fi == 0:
-                scale = 1.0
-            elif t <= 0.0:
-                scale = 0.0
+    def _prepare_render_assets(self):
+        """Decode CPU meshes once before the simulation starts, never on a hit."""
+        if self.minimal_mode:
+            return
+        for kind in self.drone_color_map:
+            self._drone_template(kind)
+        cfg = (self._config or {}).get("visual", {})
+        frames = self._get_explosion_frames()
+        if frames:
+            interval = max(.02, float(cfg.get("explosion_frame_interval", .25) or .25))
+            self._effect_duration = max(.2, float(cfg.get("explosion_duration") or interval * len(frames)))
+            material = self.rendering.MaterialRecord()
+            material.shader = "defaultUnlit"
+            if self._explosion_texture is not None:
+                material.albedo_img = self._explosion_texture
             else:
-                scale = min(1.0, t / interval)
-            mat = np.eye(4, dtype=np.float64)
-            mat[0, 0] = mat[1, 1] = mat[2, 2] = scale
-            mat[:3, 3] = start
-            try:
-                self.scene_widget.scene.set_geometry_transform(gname, mat)
-            except Exception:
-                pass
+                material.base_color = tuple(cfg.get("explosion_color", (1., .35, .08))[:3]) + (1.,)
+            self._effect_pool = ExplosionPool(frames, material, interval)
 
+    def _update_effects(self, drones, now):
+        if self._effect_pool is None:
+            return
+        floor = float((self._config or {}).get("visual", {}).get("ground_z") or 0.) + .5
+        dead = set()
+        for drone in drones:
+            if drone.destroyed:
+                dead.add(drone.name)
+                if drone.name not in self._effect_handled:
+                    x, y, z = drone.position
+                    self.active_effects[drone.name] = Explosion(now, (x, y, max(z, floor)))
+        self._effect_handled = dead
+        for name, event in list(self.active_effects.items()):
+            if now - event.start >= self._effect_duration:
+                del self.active_effects[name]
+        self._effect_pool.draw(self, self.active_effects.values(), now)
 
     def set_radars(self, radars, render=True):
         """登记雷达；render=False 时只更新 HUD 计数，不建几何体。"""
@@ -891,9 +900,11 @@ class Open3DDisplay:
         self._apply_map_lighting()
         self.drone_geoms.clear()
         self._drone_yaw.clear()
-        self._last_turn_tick = None
+        self._drone_templates = {}
         self.dynamic_geometries.clear()
         self.active_effects.clear()
+        self._effect_pool = None
+        self._explosion_frames_loaded = False
         self._effect_handled.clear()
         self._base_indicator_info = None
         self._pending_radars = []
@@ -916,6 +927,8 @@ class Open3DDisplay:
             self.paused = False
         self._round_over = False
         self.set_config(config)
+        if hasattr(self, 'rendering'):
+            self._prepare_render_assets()
         self.window.post_redraw()
 
     def _init_map_data(self):
@@ -982,6 +995,8 @@ class Open3DDisplay:
         self._replay_fleet = None
         self._drone_yaw.clear()
         self._draw_fleet(self._last_drones, True)
+        if self._effect_pool is not None:
+            self._effect_pool.draw(self, self.active_effects.values(), self._sim_elapsed)
         self._ui.sample(self._last_drones, self._last_health, True)
         self.scene_widget.force_redraw()
 
@@ -1007,8 +1022,8 @@ class Open3DDisplay:
                 self.paused = True
                 self._replay_fleet = None
                 self._drone_yaw.clear()
-                for key, effect in list(self.active_effects.items()):
-                    self._remove_effect_geometry(key, effect)
+                if self._effect_pool is not None:
+                    self._effect_pool.draw(self, (), self._sim_elapsed)
                 self._refresh_map_controls()
                 offset = (len(history.frames)-1-history.cursor)/history.fps
                 msg = f"{head} -{offset:.1f}s | live / resume"
@@ -1120,183 +1135,122 @@ class Open3DDisplay:
             return False
 
     def _rebuild_lines(self, drones):
+        """Upload at most one geometry per overlay, independent of fleet size."""
         for name in self.dynamic_geometries:
             self.scene.remove_geometry(name)
         self.dynamic_geometries.clear()
+        if not (self.enable_trails or self.enable_dashed_lines or self.show_paths):
+            return
+        trails, links, routes = [], [], []
         squads = {}
         for drone in drones:
             if drone.destroyed:
                 continue
+            if self.enable_trails and len(drone.trail) > 1:
+                trails.append((drone.trail, self._drone_color(drone)))
             if self.enable_dashed_lines and getattr(drone, "_squad_id", None) is not None:
                 squads.setdefault(drone._squad_id, []).append(drone)
-            # 轨迹线（D1：每 geometry_update_every 帧重建一次）
-            if self.enable_trails and len(drone.trail) > 1:
-                trail_name = f"trail_{drone.name}"
-                trail_color = self._color_for_type(drone.drone_type)
-                path = create_path_line(drone.trail, color=trail_color)
-                if path is not None:
-                    material_trail = self.rendering.MaterialRecord()
-                    material_trail.shader = 'unlitLine'
-                    material_trail.base_color = trail_color + (1.0,)
-                    self._safe_add_dynamic_geometry(trail_name, path, material_trail)
-
-            # 虚线连线（仅防守方；D1 同上）
-            if self.enable_dashed_lines and drone.drone_type not in self.offensive_types:
+            if drone.drone_type in self.offensive_types:
+                continue
+            if self.enable_dashed_lines:
                 target = getattr(drone, "_assigned_target", None)
-                if target is not None and hasattr(target, "position") and target.is_alive():
+                if target is not None and target.is_alive():
                     echo = getattr(target, "_afterimage", None)
-                    color = (1., .67, .20) if echo is not None else (.20, .86, 1.)
-                    dash = create_dashed_line(drone.position, echo if echo is not None else target.position,
-                                              color=color)
-                    if dash is not None:
-                        material_assign = self.rendering.MaterialRecord()
-                        material_assign.shader = 'unlitLine'
-                        material_assign.base_color = color + (1.,)
-                        self._safe_add_dynamic_geometry(f"assign_{drone.name}", dash, material_assign)
+                    end = echo if echo is not None else target.position
+                    links.append((drone.position, end, (1., .67, .20) if echo is not None else (.20, .86, 1.)))
+            if self.show_paths:
+                path = getattr(drone, "_cbs_path", None)
+                if path and len(path) >= 2:
+                    # A shortcut between decimated points can cross a building.
+                    # Preserve planner bends, including the two sides of a roof.
+                    routes.append((path, (1., .85, .2)))
+                    route_name = drone.name
+        wings = [
+            ([d.position for d in sorted(members, key=lambda d: d._wing)], (1., .55, .42))
+            for members in squads.values() if len(members) > 1
+        ]
+        material = self.rendering.MaterialRecord()
+        material.shader = "unlitLine"
+        material.base_color = (1., 1., 1., 1.)
+        material.line_width = 1.
+        if trails:
+            self._safe_add_dynamic_geometry("trail_fleet", batch_paths(trails), material)
+        if links:
+            self._safe_add_dynamic_geometry("assign_fleet", batch_dashes(links), material)
+        if wings:
+            self._safe_add_dynamic_geometry("squad_wings", batch_paths(wings), material)
+        if routes:
+            key = route_name if len(routes) == 1 else "fleet"
+            self._safe_add_dynamic_geometry(f"cbspath_{key}", batch_paths(routes), material)
 
-        # One thin line per squad, from left wing to tip to right wing.
-        if squads:
-            link = self.rendering.MaterialRecord()
-            link.shader = "unlitLine"
-            link.base_color = (1., .54, .42, 1.)
-            link.line_width = 1.
-            for team, members in squads.items():
-                members.sort(key=lambda d: d._wing)
-                path = create_path_line([d.position for d in members], color=(1., .78, .74))
-                self._safe_add_dynamic_geometry(f"squad_{team}", path, link)
-
-        # Reference routes. Local separation can divert the aircraft briefly.
-        if self.show_paths:
-            for d in drones:
-                if d.destroyed or d.drone_type in self.offensive_types:
-                    continue
-                path = getattr(d, "_cbs_path", None)
-                if not path or len(path) < 2:
-                    continue
-                if len(path) > 80:
-                    step = max(1, (len(path) + 79) // 80)   # 抽稀到 <=80 点
-                    path = [*path[:-1:step], path[-1]]
-                line = create_path_line(path, color=(1.0, 0.85, 0.2))
-                if line is not None:
-                    mat = self.rendering.MaterialRecord()
-                    mat.shader = "unlitLine"
-                    mat.base_color = (1.0, 0.85, 0.2, 1.0)
-                    mat.line_width = 1.0
-                    self._safe_add_dynamic_geometry(f"cbspath_{d.name}", line, mat)
+    def _drone_template(self, kind):
+        """Open3D copies CPU buffers on upload. Share immutable assets by model type."""
+        if kind not in self._drone_templates:
+            cfg = (self._config or {}).get("visual") or {}
+            assets = cfg.get("drone_assets") or {}
+            spans = cfg.get("drone_asset_spans") or {}
+            asset = assets.get(kind) if isinstance(assets, dict) else None
+            defender = float(cfg.get("defender_model_span", 12.) or 12.)
+            default = defender if kind in {"ScoutDrone", "InterceptorDrone"} else cfg.get("drone_asset_span", 6.)
+            span = spans.get(kind, default) if isinstance(spans, dict) else default
+            color = self._color_for_type(kind)
+            try:
+                mesh = create_drone_model_mesh(
+                    color=color, drone_type=kind, asset_path=asset or cfg.get("drone_asset"),
+                    asset_types=None if asset else cfg.get("drone_asset_types"),
+                    target_span=float(span), max_triangles=int(cfg.get("drone_asset_max_triangles", 4000)),
+                    defender_span=defender,
+                )
+            except Exception:
+                LOGGER.exception("Drone model failed, using procedural fallback")
+                mesh = create_drone_model_mesh(color=color)
+            material = self.rendering.MaterialRecord()
+            material.base_color = color + (1.,)
+            self._drone_templates[kind] = mesh, material
+        return self._drone_templates[kind]
 
     def _draw_fleet(self, drones, rebuild):
-        # S10: optional GLB drone model (per-type opt-in)
-        _vis_cfg = (self._config or {}).get("visual") or {}
-        _drone_assets = _vis_cfg.get("drone_assets") or {}
-        if not isinstance(_drone_assets, dict):
-            _drone_assets = {}
-        _drone_asset = _vis_cfg.get("drone_asset")
-        _drone_types = _vis_cfg.get("drone_asset_types")
-        _drone_span = float(_vis_cfg.get("drone_asset_span", 6.0) or 6.0)
-        _defender_span = float(_vis_cfg.get("defender_model_span", 12.0) or 12.0)
-        _drone_spans = _vis_cfg.get("drone_asset_spans") or {}
-        if not isinstance(_drone_spans, dict):
-            _drone_spans = {}
-        _drone_max_triangles = int(_vis_cfg.get("drone_asset_max_triangles", 4000) or 4000)
-        _face_velocity = bool(_vis_cfg.get("drone_face_velocity", True))
-        _turn_rate = max(0.1, float(_vis_cfg.get("drone_turn_rate", 6.0) or 6.0))
-        _turn_smoothing = max(0.1, float(_vis_cfg.get("drone_turn_smoothing", 8.0) or 8.0))
-        _turn_min_speed = max(0.0, float(_vis_cfg.get("drone_turn_min_speed", 0.5) or 0.5))
-        _yaw_offsets = _vis_cfg.get("drone_yaw_offsets") or {}
-        if not isinstance(_yaw_offsets, dict):
-            _yaw_offsets = {}
+        cfg = (self._config or {}).get("visual") or {}
+        face = cfg.get("drone_face_velocity", True)
+        min_speed = max(0., float(cfg.get("drone_turn_min_speed", .5)))
+        offsets = cfg.get("drone_yaw_offsets") or {}
+        dt = 1. / self._history.fps
+        blend = 1. - math.exp(-max(.1, float(cfg.get("drone_turn_smoothing", 8.))) * dt)
+        step = max(.1, float(cfg.get("drone_turn_rate", 6.))) * dt
 
-        import time as _time
-        _now_turn = _time.perf_counter()
-        if self._last_turn_tick is None:
-            _turn_dt = 1.0 / 30.0
-        else:
-            _turn_dt = min(0.25, max(1e-4, _now_turn - self._last_turn_tick))
-        self._last_turn_tick = _now_turn
-
-        # 记录当前存活无人机的名称，用于清理无人机几何体
-        current_drone_names = set()
-
-        # ===== 1. 处理存活无人机的模型移动和动态几何体 =====
+        live = set()
+        transform = np.eye(4)
         for drone in drones:
             if drone.destroyed:
-                # 无人机被摧毁：清除其无人机几何体（如果还在）
-                name = f"drone_{drone.name}"
-                if name in self.drone_geoms:
-                    self.scene_widget.scene.remove_geometry(name)
-                    del self.drone_geoms[name]
-                self._drone_yaw.pop(name, None)
                 continue
-
-            # 存活无人机
             name = f"drone_{drone.name}"
-            current_drone_names.add(name)
-            color = self._drone_color(drone)
-
-            # 无人机模型（矩阵移动）
+            live.add(name)
             if name not in self.drone_geoms:
-                _type_asset = _drone_assets.get(drone.drone_type)
-                _is_defender = drone.drone_type in {"ScoutDrone", "InterceptorDrone"}
-                _type_span = float(_drone_spans.get(
-                    drone.drone_type,
-                    _defender_span if _is_defender else _drone_span,
-                ))
-                try:
-                    mesh = create_drone_model_mesh(
-                        color=color,
-                        drone_type=drone.drone_type,
-                        asset_path=_type_asset or _drone_asset,
-                        asset_types=None if _type_asset else _drone_types,
-                        target_span=_type_span,
-                        max_triangles=_drone_max_triangles,
-                        defender_span=_defender_span,
-                    )  # 中心在原点；无资产时回退程序化模型
-                except Exception:
-                    LOGGER.exception("drone visual model failed; using procedural fallback")
-                    mesh = create_drone_model_mesh(color=color)
-                material = self.rendering.MaterialRecord()
-                material.base_color = color + (1.0,)
-                self._add_moving_geometry(name, mesh, material)
-                self.drone_geoms[name] = True
-            yaw = self._drone_yaw.get(name, 0.0)
-            if _face_velocity:
-                try:
-                    vx = float(drone.velocity[0])
-                    vy = float(drone.velocity[1])
-                except Exception:
-                    vx = vy = 0.0
-                speed_xy = float(np.hypot(vx, vy))
-                if speed_xy >= _turn_min_speed:
-                    target_yaw = float(np.arctan2(vy, vx))
-                    target_yaw += np.deg2rad(float(_yaw_offsets.get(drone.drone_type, 0.0)))
-                    if name not in self._drone_yaw:
-                        yaw = target_yaw
-                    else:
-                        # shortest-angle interpolation, with both a smoothing
-                        # time constant and a hard angular-rate limit
-                        diff = (target_yaw - yaw + np.pi) % (2.0 * np.pi) - np.pi
-                        blend = 1.0 - np.exp(-_turn_smoothing * _turn_dt)
-                        max_step = _turn_rate * _turn_dt
-                        step = max(-max_step, min(max_step, diff * blend))
-                        yaw = yaw + step
-                    self._drone_yaw[name] = yaw
-            mat = np.eye(4, dtype=np.float64)
-            c, s = np.cos(yaw), np.sin(yaw)
-            mat[:3, :3] = np.array([[c, -s, 0.0],
-                                    [s,  c, 0.0],
-                                    [0.0, 0.0, 1.0]], dtype=np.float64)
-            mat[:3, 3] = drone.position[:3]
-            self.scene_widget.scene.set_geometry_transform(name, mat)
-
+                self._add_moving_geometry(name, *self._drone_template(drone.drone_type))
+            yaw = self._drone_yaw.get(name, 0.)
+            vx, vy = drone.velocity[:2]
+            if face and math.hypot(vx, vy) >= min_speed:
+                target = math.atan2(vy, vx) + math.radians(float(offsets.get(drone.drone_type, 0.)))
+                if name not in self._drone_yaw:
+                    yaw = target
+                else:
+                    diff = math.remainder(target - yaw, math.tau)
+                    yaw += max(-step, min(step, diff * blend))
+                self._drone_yaw[name] = yaw
+            pose = (*drone.position, yaw)
+            if self.drone_geoms.get(name) != pose:
+                c, s = math.cos(yaw), math.sin(yaw)
+                transform[0, 0], transform[0, 1] = c, -s
+                transform[1, 0], transform[1, 1] = s, c
+                transform[:3, 3] = drone.position
+                self.scene.set_geometry_transform(name, transform)
+                self.drone_geoms[name] = pose
+        for name in self.drone_geoms.keys() - live:
+            self.scene.remove_geometry(name)
+            del self.drone_geoms[name]
+            self._drone_yaw.pop(name, None)
         if rebuild:
             self._rebuild_lines(drones)
-
-        # ===== 2. 清理不再存活的无人机几何体 =====
-        for geom_name in list(self.drone_geoms.keys()):
-            if geom_name not in current_drone_names:
-                self.scene_widget.scene.remove_geometry(geom_name)
-                del self.drone_geoms[geom_name]
-                self._drone_yaw.pop(geom_name, None)
 
     def update(self, drones: List[BaseDrone], detections, base_health: float, base_position):
         if not self.is_open:
@@ -1330,85 +1284,7 @@ class Open3DDisplay:
 
         self._draw_fleet(drones, rebuild)
 
-        # ===== 3. 处理持久化的坠毁/爆炸特效 =====
-        import time
-        now = time.time()
-
-        # 第一步：无人机被摧毁的当帧立刻生成爆炸，不再等待 falling/impact
-        for drone in drones:
-            if not drone.destroyed:
-                continue
-            effect_key = f"effect_{drone.name}"
-            if effect_key in self.active_effects or drone.name in self._effect_handled:
-                continue
-            _vis = (self._config or {}).get("visual") or {}
-            start_pos = np.array([
-                float(drone.position[0]),
-                float(drone.position[1]),
-                max(float(drone.position[2]),
-                    float(_vis.get("ground_z", 0.0) or 0.0) + 0.5),
-            ], dtype=np.float64)
-            frames = self._get_explosion_frames()
-            if not frames:
-                LOGGER.error("[Explosion] no frames available; effect skipped")
-                self._effect_handled.add(drone.name)
-                continue
-            interval = max(0.02, float(
-                _vis.get("explosion_frame_interval", 0.25) or 0.25))
-            frame_color = tuple(_vis.get(
-                "explosion_color", (1.0, 0.35, 0.08)
-            ))
-            material = self.rendering.MaterialRecord()
-            material.shader = "defaultUnlit"
-            if self._explosion_texture is not None:
-                # 原贴图 + 原 UV；不染色、不覆盖 base_color。
-                material.albedo_img = self._explosion_texture
-            else:
-                material.base_color = tuple(frame_color[:3]) + (1.0,)
-            keys = []
-            for fi, frame_mesh in enumerate(frames):
-                key = f"{effect_key}_f{fi}"
-                mesh_copy = copy.deepcopy(frame_mesh)
-                self._add_moving_geometry(key, mesh_copy, material)
-                keys.append(key)
-            info = {
-                "type": "explosion_frames",
-                "start_time": now,
-                "duration": max(0.2, float(_vis.get(
-                    "explosion_duration", interval * len(frames)
-                ) or (interval * len(frames)))),
-                "start_pos": start_pos,
-                "keys": keys,
-                "interval": interval,
-                "frames": frames,
-            }
-            self.active_effects[effect_key] = info
-            self._set_frame_explosion(effect_key, info, 0.0)
-            self._effect_handled.add(drone.name)
-
-        # 第二步：更新所有已存在的特效
-        for effect_key, info in list(self.active_effects.items()):
-            elapsed = now - info['start_time']
-            if info['type'] == 'explosion_frames':
-                if elapsed >= info['duration']:
-                    self._remove_effect_geometry(effect_key, info)
-                    continue
-                self._set_frame_explosion(effect_key, info, elapsed)
-
-        # 第三步：清理已经完全移除的无人机的特效记录
-        existing_drone_names = {d.name for d in drones}
-        for name in list(self._effect_handled):
-            if name not in existing_drone_names:
-                self._effect_handled.discard(name)
-        for effect_key in list(self.active_effects.keys()):
-            drone_name = effect_key[7:]  # 去掉 "effect_"
-            if drone_name not in existing_drone_names:
-                info = self.active_effects.get(effect_key, {})
-                # 爆炸可以比机体存活时间更长；让它自己按 duration 清理。
-                if info.get("type") == "explosion_frames":
-                    continue
-                self._remove_effect_geometry(effect_key, info)
-                self._effect_handled.discard(drone_name)
+        self._update_effects(drones, self._sim_elapsed)
 
         # ===== 4. FPS 跟踪和 HUD 更新 =====
         import time as _time
@@ -1444,30 +1320,3 @@ class Open3DDisplay:
         self.window = None
         self.app.quit()
         _release_filament(self.app, self.o3d)
-
-    @staticmethod
-    def _dashed_line_points(start, end, dash_length=8.0, gap_length=6.0):
-        start = np.array(start)
-        end = np.array(end)
-        vec = end - start
-        dist = np.linalg.norm(vec)
-        if dist < 1e-6:
-            return None
-        dirv = vec / dist
-        segment = dash_length + gap_length
-        count = int(dist // segment)
-        points = []
-        for i in range(count):
-            s = start + dirv * (i * segment)
-            e = start + dirv * (i * segment + dash_length)
-            points.append(s)
-            points.append(e)
-        tail_start = count * segment
-        if tail_start < dist:
-            s = start + dirv * tail_start
-            e = start + dirv * min(tail_start + dash_length, dist)
-            points.append(s)
-            points.append(e)
-        if not points:
-            return None
-        return np.array(points)

@@ -100,6 +100,68 @@ class CreatePathLineVectorizationTest(unittest.TestCase):
         self.assertIsNone(create_path_line([[0, 0, 0]]))
         self.assertIsNone(create_path_line([[0, 0, 0], [0, 0, 0]]))
 
+    def test_batched_paths_restart_gradient_and_never_bridge_different_drones(self):
+        from Visual.render_utils import batch_paths
+        line = batch_paths([
+            ([(0, 0, 3), (2, 0, 3), (2, 0, 3), (4, 0, 3)], (1., 0., 0.)),
+            ([(4, 0, 3), (float("nan"), 0, 0), (8, 0, 3)], (0., 1., 0.)),
+            ([(5, 3, 9)] * 2, (0., 0., 1.)),
+        ])
+        np.testing.assert_array_equal(line.lines, [[0, 1], [1, 2], [3, 4]])
+        np.testing.assert_allclose(line.colors, [[.65, 0, 0], [1, 0, 0], [0, 1, 0]])
+        self.assertTrue(np.isfinite(line.points).all())
+
+    def test_batched_dashes_clip_at_target_and_ignore_invalid_links(self):
+        from Visual.render_utils import batch_dashes
+        red, blue = (1., 0., 0.), (0., 0., 1.)
+        line = batch_dashes([
+            ((0, 0, 0), (16, 0, 0), red),
+            ((0, 0, 0), (0, 0, 0), red),
+            ((1, 1, 1), (float("inf"), 1, 1), red),
+            ((0, 0, 0), (0, 0, 14), blue),
+        ])
+        np.testing.assert_allclose(line.points, [
+            [0, 0, 0], [8, 0, 0], [14, 0, 0], [16, 0, 0], [0, 0, 0], [0, 0, 8],
+        ])
+        np.testing.assert_array_equal(line.lines, [[0, 1], [2, 3], [4, 5]])
+        np.testing.assert_allclose(line.colors, [red, red, blue])
+
+
+class EffectPoolTest(unittest.TestCase):
+    def test_only_visible_layers_and_reuse_after_seeking(self):
+        from unittest.mock import Mock
+        from Visual.effects import Explosion, ExplosionPool
+        view = Mock()
+        pool = ExplosionPool([object(), object(), object()], object(), .25)
+        event = Explosion(3., (1., 2., 3.))
+        pool.draw(view, [event], 3.)
+        self.assertEqual(view._add_moving_geometry.call_count, 1)
+        pool.draw(view, [event], 3.375)
+        self.assertEqual(view._add_moving_geometry.call_count, 2)
+        self.assertEqual(view.scene.set_geometry_transform.call_count, 2)
+        pose = view.scene.set_geometry_transform.call_args.args[1]
+        np.testing.assert_allclose(pose.diagonal(), [.5, .5, .5, 1.])
+        pool.draw(view, [event], 3.375)
+        self.assertEqual(view.scene.set_geometry_transform.call_count, 2)
+        pool.draw(view, [event], 3.1)
+        view.scene.show_geometry.assert_called_with("effect_1_0", False)
+        pool.draw(view, [event], 3.5)
+        view.scene.show_geometry.assert_called_with("effect_1_0", True)
+        self.assertEqual(view._add_moving_geometry.call_count, 2)
+
+    def test_burst_capacity_does_not_permanently_reserve_peak_vram(self):
+        from unittest.mock import Mock
+        from Visual.effects import Explosion, ExplosionPool
+        pool, view = ExplosionPool([object()], object(), .25), Mock()
+        burst = [Explosion(0., (x, 0., 3.)) for x in range(12)]
+        pool.draw(view, burst, .1)
+        self.assertEqual(view._add_moving_geometry.call_count, len(burst))
+        pool.draw(view, [], 5.)
+        self.assertEqual(view.scene.remove_geometry.call_count, 12-pool.SPARES)
+        self.assertEqual(view.scene.show_geometry.call_count, pool.SPARES)
+        pool.draw(view, [], 6.)
+        self.assertEqual(view.scene.show_geometry.call_count, pool.SPARES)
+
 
 if __name__ == "__main__":
     unittest.main()

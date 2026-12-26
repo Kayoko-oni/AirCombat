@@ -221,6 +221,26 @@ def _icon(key, size, color):
     return tile.resize((size, size), Image.Resampling.LANCZOS)
 
 
+@lru_cache(maxsize=1024)
+def _label_mask(value, face, pixels, align, limit):
+    """Reuse bounded glyph masks across HUD updates. Anchors match ImageDraw.text."""
+    font = _font(face, pixels)
+    if limit and font.getlength(value) > limit:
+        lo, hi = 0, len(value)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if font.getlength(value[:mid] + "…") <= limit:
+                lo = mid
+            else:
+                hi = mid - 1
+        value = value[:lo] + "…"
+    anchor = align + "m"
+    x, y, right, bottom = font.getbbox(value, anchor=anchor)
+    mask = Image.new("L", (right-x, bottom-y))
+    ImageDraw.Draw(mask).text((-x, -y), value, fill=255, font=font, anchor=anchor)
+    return mask, x, y
+
+
 class Strip:
     """Immediate drawing surface with hit regions in the same coordinate system."""
 
@@ -241,18 +261,10 @@ class Strip:
         self.draw.rounded_rectangle(tuple(map(self.px, (x, y, x + w, y + h))), self.px(radius), color)
 
     def text(self, x, y, value, size=14, color=TEXT, face=REGULAR, align="l", limit=None):
-        font = _font(face, max(1, self.px(size)))
-        value = str(value)
-        if limit and font.getlength(value) > self.px(limit):
-            lo, hi = 0, len(value)
-            while lo < hi:
-                mid = (lo + hi + 1) // 2
-                if font.getlength(value[:mid] + "…") <= self.px(limit):
-                    lo = mid
-                else:
-                    hi = mid - 1
-            value = value[:lo] + "…"
-        self.draw.text((self.px(x), self.px(y)), value, color, font=font, anchor=align + "m")
+        mask, dx, dy = _label_mask(str(value), face, max(1, self.px(size)), align,
+                                    self.px(limit) if limit else None)
+        if mask.width and mask.height:
+            self.image.paste(color, (self.px(x)+dx, self.px(y)+dy), mask)
 
     def icon(self, key, x, y, color, size=18):
         tile = _icon(key, max(1, self.px(size)), color)
@@ -481,7 +493,7 @@ def plot(s, data, y, h):
         arrow(*point(x, z), active, True)
     d = 5*mark
     draw.polygon([(c, c-d), (c-d, c), (c, c+d), (c+d, c)], fill=TEXT, outline=bg, width=k)
-    s.image.paste(scope.resize((size, size), Image.Resampling.LANCZOS),
+    s.image.paste(scope.reduce(k),
                   (s.px(s.w/2)-size//2, s.px(y+h/2)-size//2))
     s.text(26, y+14, "N", 12, SOFT, NUMBERS)
     s.text(s.w-24, y+h-13, f"{data.reach} m", 11, DIM, NUMBERS, "r")

@@ -338,97 +338,79 @@ def create_drone_model_mesh(position=None, color=(1.0, 0.0, 0.0), drone_type=Non
     # 不再平移，中心在原点
     return combined
 
-def create_path_line(points, color=(1.0, 0.0, 0.0)):
-    if len(points) < 2:
-        return None
-
-    pts = np.asarray(points, dtype=float)
-    if pts.ndim != 2 or pts.shape[1] < 3:
-        return None
-    pts = pts[:, :3]
-
-    # Filament may crash on invalid AABB when points contain NaN/Inf.
-    finite_mask = np.isfinite(pts).all(axis=1)
-    pts = pts[finite_mask]
-    if len(pts) < 2:
-        return None
-
-    # Remove consecutive duplicates to avoid zero-length segments.
-    # 用向量化差分替代逐点 np.linalg.norm：轨迹点数多时，原实现每帧要执行
-    # 数万次标量调用，是渲染侧最热的 Python 开销之一。
-    if len(pts) > 1:
-        steps = np.linalg.norm(np.diff(pts, axis=0), axis=1)
-        keep = np.empty(len(pts), dtype=bool)
-        keep[0] = True
-        keep[1:] = steps > _PATH_DUP_EPS
-        pts = pts[keep]
-    if len(pts) < 2:
-        return None
-
-    total = len(pts) - 1
-    segment_index = np.arange(total, dtype=np.int32)
-    lines = np.column_stack([segment_index, segment_index + 1])
-    line_set = o3d.geometry.LineSet(
-        points=o3d.utility.Vector3dVector(pts),
-        lines=o3d.utility.Vector2iVector(lines),
-    )
-    # 按线段序号做渐隐，向量化计算。
-    fades = 0.3 + 0.7 * (np.arange(1, total + 1, dtype=float) / total)
-    colors = np.minimum(1.0, np.asarray(color, dtype=float)[None, :] * fades[:, None])
-    line_set.colors = o3d.utility.Vector3dVector(colors)
-    return line_set
-
-
-def create_dashed_line(start, end, color=(1.0, 0.8, 0.0), dash_length=8.0, gap_length=6.0):
-    """Create a dashed LineSet between two 3D points.
-
-    start, end: sequence-like of length 3
-    dash_length, gap_length: in same units as points
-    """
-    start = np.array(start, dtype=float)
-    end = np.array(end, dtype=float)
-    if not np.isfinite(start).all() or not np.isfinite(end).all():
-        return None
-    vec = end - start
-    dist = np.linalg.norm(vec)
-    if not np.isfinite(dist) or dist < 1e-6:
-        return None
-    dirv = vec / dist
-    segment = dash_length + gap_length
-    count = int(dist // segment)
-    points = []
-    lines = []
-    idx = 0
-    def push_seg(a, b):
-        nonlocal idx
-        points.append(a.tolist())
-        points.append(b.tolist())
-        lines.append([idx, idx + 1])
-        idx += 2
-
-    for i in range(count):
-        s = start + dirv * (i * segment)
-        e = start + dirv * (i * segment + dash_length)
-        push_seg(s, e)
-
-    # tail
-    tail_start = count * segment
-    if tail_start < dist:
-        s = start + dirv * tail_start
-        e = start + dirv * min(tail_start + dash_length, dist)
-        push_seg(s, e)
-
-    if not points:
-        return None
-
-    import open3d as o3d
-    line_set = o3d.geometry.LineSet(
+def _line_set(points, lines, colors):
+    geometry = o3d.geometry.LineSet(
         points=o3d.utility.Vector3dVector(points),
         lines=o3d.utility.Vector2iVector(lines),
     )
-    colors = [list(color) for _ in range(len(lines))]
-    line_set.colors = o3d.utility.Vector3dVector(colors)
-    return line_set
+    geometry.colors = o3d.utility.Vector3dVector(colors)
+    return geometry
+
+
+def batch_paths(paths):
+    """Build one LineSet for (polyline, RGB) records. Never join separate tracks."""
+    # Keep a separate boundary for each polyline so both fading and links restart.
+    groups = [(p, color) for p, color in paths if len(p) >= 2]
+    if not groups:
+        return None
+    points = np.concatenate([np.asarray(p, dtype=float)[:, :3] for p, _ in groups])
+    counts = np.array([len(p) for p, _ in groups], dtype=np.int32)
+    ids = np.repeat(np.arange(len(groups), dtype=np.int32), counts)
+    finite = np.isfinite(points).all(axis=1)
+    if not finite.all():
+        points, ids = points[finite], ids[finite]
+    if len(ids) < 2:
+        return None
+    # Drop duplicate consecutive samples but always keep the first point of a path.
+    delta = np.diff(points, axis=0)
+    keep = np.empty(len(points), bool)
+    keep[0] = True
+    keep[1:] = (ids[1:] != ids[:-1]) | (np.einsum("ij,ij->i", delta, delta) > _PATH_DUP_EPS**2)
+    if not keep.all():
+        points, ids = points[keep], ids[keep]
+    ends = np.flatnonzero(ids[1:] == ids[:-1]).astype(np.int32) + 1
+    if not len(ends):
+        return None
+    lines = np.column_stack((ends-1, ends))
+    track = ids[ends]
+    counts = np.bincount(track, minlength=len(groups))
+    offsets = counts.cumsum()-counts
+    fades = .3+.7*(np.arange(1, len(ends)+1)-offsets[track])/counts[track]
+    rgb = np.asarray([color for _, color in groups], dtype=float)
+    return _line_set(points, lines, np.minimum(1., rgb[track]*fades[:, None]))
+
+
+def create_path_line(points, color=(1., 0., 0.)):
+    pts = np.asarray(points, dtype=float)
+    if pts.ndim != 2 or pts.shape[1] < 3:
+        return None
+    return batch_paths([(pts, color)])
+
+
+def batch_dashes(links, dash_length=8., gap_length=6.):
+    """Vectorize dash positions for (start, end, RGB) links, clipping the last dash."""
+    if not links or dash_length <= 0 or gap_length < 0:
+        return None
+    start, end, colors = (np.asarray(part, dtype=float) for part in zip(*links))
+    delta = end - start
+    distance = np.linalg.norm(delta, axis=1)
+    valid = np.isfinite(distance) & (distance > _PATH_DUP_EPS)
+    if not valid.any():
+        return None
+    start, delta, distance, colors = (a[valid] for a in (start, delta, distance, colors))
+    stride = dash_length + gap_length
+    counts = np.ceil(distance/stride).astype(np.int32)
+    ids = np.repeat(np.arange(len(counts)), counts)
+    offsets = (np.arange(len(ids)) - (counts.cumsum()-counts)[ids])*stride
+    spans = np.column_stack((offsets, np.minimum(offsets+dash_length, distance[ids])))
+    points = start[ids, None, :] + (delta/distance[:, None])[ids, None, :]*spans[:, :, None]
+    lines = np.arange(2*len(ids), dtype=np.int32).reshape(-1, 2)
+    return _line_set(points.reshape(-1, 3), lines, colors[ids])
+
+
+def create_dashed_line(start, end, color=(1., .8, 0.), dash_length=8., gap_length=6.):
+    return batch_dashes([(start, end, color)], dash_length, gap_length)
+
 
 def create_guts_base_mesh(position): #添加基地模型
     import open3d as o3d
