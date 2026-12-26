@@ -10,9 +10,15 @@
 - 重置接口清空缓存
 """
 
+from itertools import permutations
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
+
+import numpy as np
 
 import main
+from algorithms import auction_assign as matching
 
 
 class FakeDrone:
@@ -29,6 +35,58 @@ class FakeDrone:
     def kill(self) -> None:
         """模拟被摧毁。"""
         self._alive = False
+
+
+class MatchingTest(unittest.TestCase):
+    def tearDown(self):
+        main._reset_assignment_throttle()
+
+    def test_rectangular_optimum_including_negative_scores(self):
+        cfg = matching.ImprovedAuctionConfig(solver="exact")
+        rng = np.random.default_rng(2026)
+        for rows in range(1, 6):
+            for cols in range(1, 6):
+                value = rng.normal(-2., 1., (rows, cols))
+                i, j = matching._match_indices(value, cfg)
+                self.assertEqual(len(i), min(rows, cols))
+                self.assertEqual(len(set(i)), len(i))
+                self.assertEqual(len(set(j)), len(j))
+                short = value if rows <= cols else value.T
+                best = max(sum(short[r, c] for r, c in enumerate(order))
+                           for order in permutations(range(max(rows, cols)), len(i)))
+                self.assertAlmostEqual(value[i, j].sum(), best)
+
+    def test_both_solvers_keep_objects_and_reset_per_round(self):
+        drones = [FakeDrone(str(i)) for i in range(5)]
+        score = np.array([[0., 0., 9.], [9., 0., 0.]])
+        for solver in ("auction", "exact"):
+            cfg = matching.ImprovedAuctionConfig(solver=solver)
+            for matrix in (score, score.T):
+                defenders, tasks = drones[:len(matrix)], drones[len(matrix):]
+                with patch.object(matching, "_build_cma_enhanced_utility", return_value=matrix):
+                    result = matching.greedy_assignment(defenders, tasks, cfg)
+                for d, row in zip(defenders, matrix):
+                    self.assertIs(result[d.name], tasks[row.argmax()] if row.any() else None)
+                self.assertEqual(len(matching._LAST_TARGET_BY_DEFENDER), 2)
+                main._reset_assignment_throttle()
+                self.assertFalse(matching._LAST_TARGET_BY_DEFENDER)
+
+    def test_fallback_when_no_responders_uses_nearest_valid_drone(self):
+        def unit(x):
+            return SimpleNamespace(name=str(x), position=[x, 0., 50.], velocity=[0., 0., 0.])
+        group = [unit(x) for x in (40, 3, 100, 11, 8)]
+        tasks = [unit(0), unit(101), unit(1200)]
+        for k in (1, 4, 5):
+            cfg = matching.ImprovedAuctionConfig(top_k_proposers=k, spatial_cell_size=10.,
+                                                  spatial_query_radius=15., response_threshold=2.)
+            value = matching._build_cma_enhanced_utility(group, tasks, cfg)
+            np.testing.assert_array_equal(value.argmax(axis=0), [1, 2, 2])
+            self.assertEqual(value[0, 0], -cfg.out_of_range_penalty)
+
+    def test_scipy_unavailable_preserves_legacy_mode(self):
+        with patch.object(matching, "linear_sum_assignment", None), self.assertWarns(RuntimeWarning):
+            cfg = matching.ImprovedAuctionConfig(solver="exact")
+        self.assertEqual(cfg.solver, "auction")
 
 
 class AssignmentThrottleTest(unittest.TestCase):

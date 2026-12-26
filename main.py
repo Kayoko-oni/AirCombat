@@ -542,6 +542,8 @@ _assignment_cache: dict = {
 
 def _reset_assignment_throttle() -> None:
     """重置任务分配节流状态（供单元测试与多次仿真复用）。"""
+    from algorithms.auction_assign import reset_assignment_history
+    reset_assignment_history()
     _assignment_cache["time"] = 0.0
     _assignment_cache["assignment"] = {}
     _assignment_cache["defender_names"] = frozenset()
@@ -1363,8 +1365,6 @@ def run_simulation(config: dict):
 
 
 def _run_round(config, display):
-    from algorithms.auction_assign import _LAST_TARGET_BY_DEFENDER
-    _LAST_TARGET_BY_DEFENDER.clear()
     _DRONE_COUNT_PEAK.update(_EMPTY_PEAK)
     switch = None
     _reset_drone_name_seq()

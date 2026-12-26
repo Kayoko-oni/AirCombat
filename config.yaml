@@ -86,7 +86,8 @@ path_planning:
   climb_clearance: 5.0      # 米，爬升到障碍顶端之上所需最小安全距离
 
 assignment:
-  # 改进拍卖 + CMA 动态分配参数（默认调优版，可在此直接调参）
+  solver: exact  # 矩形精确匹配，设为 auction 可复现改进拍卖实验
+  # 以下至 local_refine_rounds 仅作用于 auction，其余为共用效用参数。
   epsilon_start: 0.8 # 贪婪搜索参数
   epsilon_end: 0.002
   epsilon_decay: 0.25

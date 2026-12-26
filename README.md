@@ -31,7 +31,7 @@ python main.py
 
 ## 配置与测试
 
-在 [config.yaml](config.yaml) 中调整仿真和 `path_planning` 参数。另见[场景配置](scenes/README.md)和[环境、评估与资产许可](SETUP.md)。
+在 [config.yaml](config.yaml) 中调整仿真和 `path_planning` 参数。`assignment.solver` 默认使用 `exact` 精确匹配，设为 `auction` 使用原拍卖算法。另见[场景配置](scenes/README.md)和[环境、评估与资产许可](SETUP.md)。
 
 三维导航下可调整 `formations`。默认留守比例 `reserve_fraction` 为 65%，其中固定哨位 `fixed_fraction` 占防守总数的 50%。设 `squad_size: 1` 关闭编队，`barrier: false` 恢复巡逻，`dodge: false` 关闭侧闪。压测加 `--formations` 可启用编队与布防。
 

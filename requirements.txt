@@ -1,5 +1,6 @@
 open3d>=0.17.2
 numpy>=1.25
+scipy>=1.9
 pyyaml>=6.0
 matplotlib>=3.8
 Pillow>=9.2

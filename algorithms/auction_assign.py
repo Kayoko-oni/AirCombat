@@ -8,6 +8,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+try:
+    from scipy.optimize import linear_sum_assignment
+except ImportError:  # 兼容仅安装 NumPy 的旧版离线实验环境
+    linear_sum_assignment = None
+
 _MAX_BATTERY_REF = 120.0
 _MAX_HEALTH_REF = 150.0
 _MAX_SPEED_REF = 40.0
@@ -86,6 +91,15 @@ class ImprovedAuctionConfig:
     non_responder_penalty: float = 55.0
     sticky_assignment_bonus: float = 10.0
     reassignment_penalty: float = 6.0
+    solver: str = "auction"  # 旧实验脚本默认使用拍卖，项目配置显式启用 exact。
+
+    def __post_init__(self):
+        if self.solver not in ("exact", "auction"):
+            raise ValueError("assignment.solver must be 'exact' or 'auction'")
+        if self.solver == "exact" and linear_sum_assignment is None:
+            import warnings
+            warnings.warn("SciPy unavailable, falling back to auction matching", RuntimeWarning)
+            self.solver = "auction"
 
 
 class ImprovedAuctionSolver:
@@ -344,7 +358,7 @@ def greedy_assignment(
     map_grid: Optional[Any] = None,
     jammed_mask: Optional[np.ndarray] = None,
 ) -> Dict[str, Optional[Any]]:
-    """基于改进拍卖算法的 AirCombat 兼容分配接口。
+    """按相同效用矩阵进行精确匹配或改进拍卖。
 
     参数:
         defenders:      防守方无人机列表
@@ -360,31 +374,19 @@ def greedy_assignment(
         - 若仍不收敛，降级为最近邻贪心分配，保证 30+ 无人机不崩溃
     """
 
-    if not defenders:
-        return {}
-
-    if not attackers:
+    if not defenders or not attackers:
+        reset_assignment_history()
         return {d.name: None for d in defenders}
 
     cfg = config or ImprovedAuctionConfig()
 
     utility = _build_cma_enhanced_utility(defenders, attackers, cfg, map_grid=map_grid, jammed_mask=jammed_mask)
 
-    n_def, n_att = utility.shape
     assignment: Dict[str, Optional[Any]] = {d.name: None for d in defenders}
-
-    # ── 带回退保护的拍卖求解 ──
     try:
-        if n_def >= n_att:
-            result = _solve_with_fallback(utility, cfg, n_def, n_att, transposed=False)
-            for attacker_idx, defender_idx in enumerate(result.task_to_agent.tolist()):
-                defender = defenders[int(defender_idx)]
-                assignment[defender.name] = attackers[attacker_idx]
-        else:
-            result = _solve_with_fallback(utility.T, cfg, n_att, n_def, transposed=True)
-            for defender_idx, attacker_idx in enumerate(result.task_to_agent.tolist()):
-                defender = defenders[defender_idx]
-                assignment[defender.name] = attackers[int(attacker_idx)]
+        rows, cols = _match_indices(utility, cfg)
+        for row, col in zip(rows, cols):
+            assignment[defenders[row].name] = attackers[col]
     except RuntimeError:
         # 两次拍卖均失败 → 降级为最近邻贪心
         assignment = _nearest_neighbor_assignment(defenders, attackers)
@@ -393,13 +395,18 @@ def greedy_assignment(
     return assignment
 
 
-def _solve_with_fallback(
-    utility: np.ndarray,
-    cfg: ImprovedAuctionConfig,
-    n_agents: int,
-    n_tasks: int,
-    transposed: bool,
-) -> AssignmentResult:
+def _match_indices(utility: np.ndarray, cfg: ImprovedAuctionConfig) -> Tuple[np.ndarray, np.ndarray]:
+    """返回 (防守机下标, 任务下标)。两种求解器均匹配较小一方的全部成员。"""
+    if cfg.solver == "exact":
+        # 矩形线性分配可直接处理数量悬殊的两侧，不需要为空任务竞价。
+        return linear_sum_assignment(utility, maximize=True)
+    rows, cols = utility.shape
+    if rows >= cols:
+        return _solve_with_fallback(utility, cfg).task_to_agent, np.arange(cols)
+    return np.arange(rows), _solve_with_fallback(utility.T, cfg).task_to_agent
+
+
+def _solve_with_fallback(utility: np.ndarray, cfg: ImprovedAuctionConfig) -> AssignmentResult:
     """带一级重试的拍卖求解：不收敛时用 3x 迭代再试一次。"""
     solver = ImprovedAuctionSolver(cfg)
     try:
@@ -452,14 +459,19 @@ def _nearest_neighbor_assignment(
 _LAST_TARGET_BY_DEFENDER: Dict[str, str] = {}
 
 
+def reset_assignment_history() -> None:
+    """清除上一局的目标偏好，避免同名机体继承粘性加分。"""
+    _LAST_TARGET_BY_DEFENDER.clear()
+
+
 def _remember_assignment(assignment: Dict[str, Optional[Any]]) -> None:
     """缓存上一帧分配结果，用于抑制频繁切换目标。"""
-    global _LAST_TARGET_BY_DEFENDER
     next_mapping: Dict[str, str] = {}
     for defender_name, attacker in assignment.items():
         if attacker is not None:
             next_mapping[defender_name] = str(getattr(attacker, "name", ""))
-    _LAST_TARGET_BY_DEFENDER = next_mapping
+    _LAST_TARGET_BY_DEFENDER.clear()
+    _LAST_TARGET_BY_DEFENDER.update(next_mapping)
 
 
 def _resolve_geo_position(entity: Any) -> Tuple[float, float, float]:
@@ -679,18 +691,20 @@ def _build_cma_enhanced_utility(
     links = _pairwise_distance_matrix(defender_positions, defender_positions,
                                       cfg.height_weight) <= 1.5*cfg.communication_range
     k = min(n_def, max(1, cfg.top_k_proposers))
-    if valid.all() and k < n_def:
-        top = np.argpartition(distance_matrix, k-1, axis=0)[:k]
-        connected = links[top].any(axis=0).T
-        primary = top[0]
+    all_valid = valid.all()
+    eligible = distance_matrix if all_valid else np.where(valid, distance_matrix, np.inf)
+    # argpartition 只保证前 k 名的集合，首项未必最近。
+    primary = eligible.argmin(axis=0)
+    if k == n_def:
+        reachable = links.any(axis=0)[:, None] if all_valid else links.T @ valid
+        connected = valid & reachable
     else:
-        connected = np.zeros_like(valid)
-        primary = np.empty(n_att, dtype=int)
-        for col in range(n_att):
-            candidates = np.flatnonzero(valid[:, col]).tolist()
-            top = _select_top_k_proposers(distance_matrix[:, col], candidates, k)
-            connected[:, col] = valid[:, col] & links[top].any(axis=0)
-            primary[col] = top[0]
+        top = np.argpartition(eligible, k-1, axis=0)[:k]
+        adjacent = links[top]
+        if not all_valid:
+            # 某列有效候选不足 k 个时，不允许填充项参与连接。
+            adjacent &= valid[top, np.arange(n_att)][:, :, None]
+        connected = valid & adjacent.any(axis=0).T
     missing = np.flatnonzero(~connected.any(axis=0))
     connected[primary[missing], missing] = True
     responders = connected & (feasibility >= cfg.response_threshold)
@@ -733,21 +747,6 @@ def _build_cma_enhanced_utility(
     if jammed_mask is not None and jammed_mask.any():
         utility[jammed_mask, :] = -cfg.out_of_range_penalty
     return utility
-
-
-def _select_top_k_proposers(distance_row: np.ndarray, candidate_indices: List[int], k: int = 2) -> List[int]:
-    """选取距离最近的至多 K 个提议者（Top-K 机制，避免单点故障）。"""
-    if distance_row.size == 0 or not candidate_indices:
-        if distance_row.size > 0:
-            return [int(np.argmin(distance_row))]
-        return []
-    k = max(1, min(k, len(candidate_indices)))
-    candidate_dist = distance_row[candidate_indices]
-    if k >= len(candidate_indices):
-        return list(candidate_indices)
-    # 用 argpartition 取前 k 小
-    kth = np.argpartition(candidate_dist, k - 1)[:k]
-    return [int(candidate_indices[i]) for i in kth]
 
 
 def _select_proposer(distance_row: np.ndarray, candidate_indices: List[int]) -> int:
