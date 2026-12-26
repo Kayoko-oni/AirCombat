@@ -7,7 +7,7 @@
 - Source: https://sketchfab.com/3d-models/drone-688425e1cddb4a288a12b00246a76d43
 - License: **CC BY 4.0** (https://creativecommons.org/licenses/by/4.0/)
 - Local modifications: copied as `quadcopter.glb`; in-engine scaling, Y-up → Z-up rotation,
-  centering, optional triangle decimation and uniform team color.
+  centering, triangle decimation, baked albedo and occlusion, and team livery.
 
 This model is used as the visual asset for the offensive drone types:
 `AttackDrone`, `TankDrone`, `AntiRadiationDrone`.
@@ -32,7 +32,7 @@ Backup option.
 - Local modifications: converted from GLB to static PLY; removed the `Plane_0`
   backdrop mesh; in-engine scaling, Y-up → Z-up rotation and centering.
 
-Currently used for both defensive drone types (`ScoutDrone`, `InterceptorDrone`).
+Backup option.
 
 ## `interceptor_quad.ply`
 
@@ -41,6 +41,6 @@ Currently used for both defensive drone types (`ScoutDrone`, `InterceptorDrone`)
 - Source: https://sketchfab.com/3d-models/drone-88c06a164f69460a92f0e0d7954a0c05
 - License: **CC BY 4.0** (https://creativecommons.org/licenses/by/4.0/)
 - Local modifications: converted from GLB to static PLY; in-engine scaling,
-  Y-up → Z-up rotation, centering, optional triangle decimation and uniform color.
+  Y-up → Z-up rotation, centering, triangle decimation, team livery, and procedural struts, rotors and motor caps.
 
-Backup option (备选一).
+Currently used for `ScoutDrone` and `InterceptorDrone`.

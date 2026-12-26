@@ -64,6 +64,34 @@ class CbsFailureBackoffTest(unittest.TestCase):
 
 
 @unittest.skipUnless(_HAS_OPEN3D, "open3d 未安装，跳过渲染几何测试")
+class DroneAssetTest(unittest.TestCase):
+    def test_livery_is_independent_within_navigation_and_mesh_budgets(self) -> None:
+        from Visual.render_utils import load_drone_asset_mesh
+
+        for name, span in (("quadcopter.glb", 13.), ("interceptor_quad.ply", 10.)):
+            with self.subTest(asset=name):
+                path = "Data/models/drones/" + name
+                red = load_drone_asset_mesh(path, span, 6000, (1., .1, .1))
+                vertices = np.asarray(red.vertices)
+                self.assertLessEqual(len(red.triangles), 6000)
+                self.assertLessEqual(np.linalg.norm(vertices[:, :2], axis=1).max(), 8.5)
+                self.assertLessEqual(np.abs(vertices[:, 2]).max(), 1.5)
+                self.assertTrue(red.has_vertex_normals())
+                self.assertTrue(red.has_vertex_colors())
+                paint = np.asarray(red.vertex_colors).copy()
+                self.assertTrue(np.all((paint >= 0) & (paint <= 1)))
+                self.assertGreater(np.ptp(paint[:, 0]), .1)
+
+                blue = load_drone_asset_mesh(path, span, 6000, (.1, .1, 1.))
+                self.assertFalse(np.allclose(paint, np.asarray(blue.vertex_colors)))
+                blue.translate((10., 0., 0.)).paint_uniform_color((0., 0., 0.))
+                np.testing.assert_array_equal(paint, np.asarray(red.vertex_colors))
+                rebuilt = load_drone_asset_mesh(path, span, 6000, (1., .1, .1))
+                np.testing.assert_allclose(paint, np.asarray(rebuilt.vertex_colors))
+                np.testing.assert_allclose(vertices, np.asarray(rebuilt.vertices))
+
+
+@unittest.skipUnless(_HAS_OPEN3D, "open3d 未安装，跳过渲染几何测试")
 class CreatePathLineVectorizationTest(unittest.TestCase):
     """向量化后的 ``create_path_line`` 与旧实现的语义等价性。"""
 

@@ -1297,7 +1297,13 @@ class Open3DDisplay:
                 LOGGER.exception("Drone model failed, using procedural fallback")
                 mesh = create_drone_model_mesh(color=color)
             material = self.rendering.MaterialRecord()
-            material.base_color = color + (1.,)
+            # Tint is baked into vertex colors once. Neutral albedo preserves
+            # that tint, including neutral components such as motors.
+            material.shader = "defaultLit"
+            material.base_color = (.57, .57, .57, 1.)
+            material.base_roughness = .55
+            material.base_metallic = .08
+            material.base_reflectance = .3
             self._drone_templates[kind] = mesh, material
         return self._drone_templates[kind]
 

@@ -18,6 +18,97 @@ def create_drone_mesh(position, color=(1.0, 0.0, 0.0)):
 _DRONE_ASSET_CACHE = {}
 
 
+def _bake_drone_surface(mesh, material):
+    """Retain panel and occlusion detail when decimating UV-mapped GLB models."""
+    if not mesh.has_triangle_uvs():
+        return
+    uv = np.asarray(mesh.triangle_uvs)
+
+    def sample(texture):
+        pixels = np.asarray(texture)
+        if pixels.ndim != 3 or pixels.shape[2] < 3 or not pixels.size:
+            return None
+        h, w = pixels.shape[:2]
+        u, v = np.clip(uv, 0., 1.).T
+        # Open3D's imported triangle UVs use the opposite vertical image origin.
+        return pixels[np.rint((1-v)*(h-1)).astype(int), np.rint(u*(w-1)).astype(int), :3]/255.
+
+    rgb = sample(getattr(material, "albedo_img", None))
+    if rgb is not None:
+        ao = sample(getattr(material, "ao_img", None))
+        if ao is not None:
+            rgb *= .18+.82*ao[:, :1]
+        indices = np.asarray(mesh.triangles).ravel()
+        n = len(mesh.vertices)
+        count = np.maximum(1, np.bincount(indices, minlength=n))
+        averaged = np.column_stack([np.bincount(indices, weights=channel, minlength=n)/count
+                                    for channel in rgb.T])
+        mesh.vertex_colors = o3d.utility.Vector3dVector(averaged)
+    # The simplifier handles vertex attributes but does not remap UV seams.
+    mesh.triangle_uvs = o3d.utility.Vector2dVector()
+
+
+def _paint_airframe(mesh, color):
+    """Team livery with graphite undersides, painted panels and light rotor tips."""
+    vertices = np.asarray(mesh.vertices)
+    lo, hi = vertices.min(axis=0), vertices.max(axis=0)
+    x, y, z = ((vertices-lo)/np.maximum(hi-lo, 1e-6)).T
+    # Work in normalized model space so livery does not change with map scale.
+    edge = np.maximum(np.abs(x-.5), np.abs(y-.5))
+    paint = np.asarray(color, dtype=float)
+    carbon = np.array([.13, .17, .23])
+    coverage = np.clip((z-.18)*3.4, .06, 1.)
+    rgb = carbon+(paint-carbon)*coverage[:, None]
+    if mesh.has_vertex_colors():
+        tone = np.asarray(mesh.vertex_colors).mean(axis=1)
+        rgb *= np.clip(.42+17*tone[:, None], .42, 1.05)
+        inlay = np.clip(8*(tone-.065), 0., .7)
+        rgb += (.88-rgb)*inlay[:, None]
+    else:
+        # Retain a dark centre panel and pick out the upper motor guards.
+        rgb[(np.abs(x-.5) < .09) & (np.abs(y-.5) < .15)] = carbon
+        rgb[(edge > .34) & (z < .35)] = carbon
+    rgb[edge > .475] = [.8, .85, .92]
+    # Filament's lit vertex colors are linear, while our palette is sRGB.
+    rgb = np.clip(rgb, 0., 1.)
+    linear = np.where(rgb <= .04045, rgb/12.92, ((rgb+.055)/1.055)**2.4)
+    mesh.vertex_colors = o3d.utility.Vector3dVector(linear)
+
+
+def _ducted_frame(span, color):
+    """Complete the isolated motor rings of interceptor_quad.ply as one static mesh."""
+    mesh = o3d.geometry.TriangleMesh()
+    graphite, alloy = (.026, .042, .066), (.33, .4, .45)
+
+    def piece(part, xyz, angle, tint):
+        part.translate(-part.get_center())
+        part.rotate(part.get_rotation_matrix_from_xyz((0., 0., angle)), center=(0., 0., 0.))
+        part.translate(xyz)
+        part.paint_uniform_color(tint)
+        return part
+
+    for i in range(4):
+        theta = (i+.5)*np.pi/2
+        x, y = .462*np.cos(theta), .462*np.sin(theta)
+        # Struts overlap both the centre housing and the motor. Blades use
+        # the measured inner radius, independent of configured vehicle size.
+        mesh += piece(o3d.geometry.TriangleMesh.create_box(.39, .04, .024),
+                      (.59*x, .59*y, -.008), theta, alloy)
+        mesh += piece(o3d.geometry.TriangleMesh.create_box(.278, .029, .008),
+                      (x, y, .012), theta+(.82 if i % 2 else -.82), graphite)
+        mesh += piece(o3d.geometry.TriangleMesh.create_cylinder(.034, .045, 8, 1),
+                      (x, y, .003), 0., graphite)
+        mesh += piece(o3d.geometry.TriangleMesh.create_cylinder(.022, .012, 8, 1),
+                      (x, y, .027), 0., color)
+    mesh += piece(o3d.geometry.TriangleMesh.create_box(.112, .194, .035),
+                  (0., 0., .04), 0., graphite)
+    mesh += piece(o3d.geometry.TriangleMesh.create_box(.05, .114, .026),
+                  (.144, 0., .021), 0., (.76, .85, .90))
+    mesh.scale(span, center=(0., 0., 0.))
+    mesh.compute_vertex_normals()
+    return mesh
+
+
 def load_drone_asset_mesh(asset_path, target_span=6.0, max_triangles=4000,
                           color=None):
     """Load one GLB/OBJ drone model, normalize it to the current drone convention.
@@ -26,6 +117,13 @@ def load_drone_asset_mesh(asset_path, target_span=6.0, max_triangles=4000,
     - center at origin and scale the largest dimension to `target_span`.
     - decimate to keep tens of drones cheap to render.
     """
+    frame = None
+    if Path(asset_path).name.lower() == "interceptor_quad.ply" and color is not None:
+        frame = _ducted_frame(float(target_span), color)
+        if max_triangles > len(frame.triangles)+500:
+            max_triangles -= len(frame.triangles)
+        elif max_triangles > 0:
+            frame = None
     key = (str(asset_path), float(target_span), int(max_triangles))
     cached = _DRONE_ASSET_CACHE.get(key)
     if cached is None:
@@ -41,7 +139,11 @@ def load_drone_asset_mesh(asset_path, target_span=6.0, max_triangles=4000,
                 model = o3d.io.read_triangle_model(str(p))
                 merged = o3d.geometry.TriangleMesh()
                 for item in getattr(model, "meshes", []):
-                    merged += item.mesh
+                    part = item.mesh
+                    index = item.material_idx
+                    if 0 <= index < len(model.materials):
+                        _bake_drone_surface(part, model.materials[index])
+                    merged += part
                 mesh = merged
             except Exception:
                 mesh = None
@@ -75,7 +177,9 @@ def load_drone_asset_mesh(asset_path, target_span=6.0, max_triangles=4000,
         _DRONE_ASSET_CACHE[key] = mesh
     out = copy.deepcopy(_DRONE_ASSET_CACHE[key])
     if color is not None:
-        out.paint_uniform_color(color)
+        _paint_airframe(out, color)
+    if frame is not None:
+        out += frame
     return out
 
 
